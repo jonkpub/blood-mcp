@@ -11,15 +11,17 @@ pub struct Change {
 }
 
 pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Change>, dry_run: bool, idem: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
-    let ids = history(store, label)?
-    require(revision == ids[0], "revision conflict")?
     require(changes.len() >= 1 && changes.len() <= 24, "invalid request")?
-    require(ids.len() < MAX_HISTORY + 1, "history limit")?
+    let request_digest = sha256_hex(std.bytes.of_str(std.json.encode(changes)))?
     if idem.len() > 0 {
         if idem_lookup(store, label, idem)? is .Some(prev) {
-            return prev
+            require(prev.starts_with(request_digest), "idempotency conflict")?
+            return prev[65..prev.len()].clone()
         }
     }
+    let ids = history(store, label)?
+    require(revision == ids[0], "revision conflict")?
+    require(ids.len() < MAX_HISTORY + 1, "history limit")?
     let files = snapshot(store.repo, revision)?
     let before = files.clone()
     let touched = Vec.new<str>()
@@ -65,7 +67,12 @@ pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Chang
     let new = commit_files(store.repo, files, .Some(revision.clone()), msg)?
     git_ok(store.repo, ["update-ref", client_ref(label), new.clone(), revision.clone()])?
     let result = encode_apply(new, revision, "unmerged", touched)
-    if idem.len() > 0 { idem_store(store, label, idem, result.clone())? }
+    if idem.len() > 0 {
+        let stored = request_digest.clone()
+        stored.push("\n")
+        stored.push(result)
+        idem_store(store, label, idem, stored)?
+    }
     result
 }
 

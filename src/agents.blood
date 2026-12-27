@@ -132,8 +132,30 @@ pub fn guidance_inbox(inbox: Inbox, store: Store, actor: str) -> str needs { Nat
     s
 }
 
-pub fn coordinator_queue(inbox: Inbox) -> str needs { Native } fails { Rejected } {
-    sqlite_query(inbox.db, "SELECT id,label,alias,revision,message,stamp,updated,state,outcome,stale FROM guidance ORDER BY stamp DESC LIMIT 32", "[]")?
+pub fn coordinator_queue(inbox: Inbox, offset: u64) -> str needs { Native } fails { Rejected } {
+    require(offset <= MAX_RECORDS, "invalid request")?
+    let params = "["
+    std.text.push_u64(mut params, offset)
+    params.push("]")
+    let rows = sqlite_query(inbox.db, "SELECT id,label,alias,revision,message,stamp,updated,state,outcome,stale FROM guidance ORDER BY stamp DESC LIMIT 32 OFFSET ?", params)?
+    let s = "{\"guidance\":"
+    s.push(rows)
+    s.push(",\"next_offset\":")
+    if rows == "[]" || row_count(rows) < 32 {
+        s.push("null")
+    } else {
+        std.text.push_u64(mut s, offset + 32)
+    }
+    s.push("}")
+    s
+}
+
+priv fn row_count(rows: str) -> u64 {
+    let n: u64 = 0
+    for c in std.text.chars(rows) {
+        if c == '{' { n += 1 }
+    }
+    n
 }
 
 pub fn coordinator_publish(inbox: Inbox, store: Store, alias: str, status: str, revision: str, summary: str, result: str) needs { Native, std.sys.Process, std.sys.Clock } fails { Rejected } {
@@ -159,28 +181,42 @@ pub fn coordinator_publish(inbox: Inbox, store: Store, alias: str, status: str, 
 @derive(std.Json)
 struct PublishRow { status: str, summary: str, revision: str, stamp: i64, result: str, alias: str }
 
+@derive(std.Json)
+struct GuideState {
+    state: str
+    updated: i64
+    revision: str
+    label: str
+}
+
 pub fn coordinator_transition(inbox: Inbox, store: Store, ident: str, expected: i64, state: str, outcome: str, reapprove: bool) -> str needs { Native, std.sys.Process, std.sys.Clock } fails { Rejected } {
     require(is_hex64(ident), "invalid request")?
     require(!has_forbidden_text(outcome), "invalid bounded text")?
     let rows = sqlite_query(inbox.db, "SELECT state,updated,revision,label FROM guidance WHERE id=?", encode_one(ident.clone()))?
-    require(rows != "[]", "guidance conflict")?
-    require(rows.contains(std.json.encode(expected)) || rows.contains("\"updated\":"), "guidance conflict")?
-    let current_tip = history(store, "ClientA")? 
-    let _ = current_tip
-    if state == "accepted" {
-        // stale revisions stay pending until the owner reapproves
-        if !reapprove {
-            // flag only; caller inspects stale
-        }
+    let parsed = std.json.decode<Vec<GuideState>>(rows) catch { _ => fail reject("guidance conflict") }
+    require(parsed.len() == 1, "guidance conflict")?
+    let row = parsed[0].clone()
+    require(row.updated == expected, "guidance conflict")?
+    let tip = history(store, row.label)?
+    let stale = row.revision != tip[0]
+    if stale {
+        let mark = "["
+        mark.push(std.json.encode(ident.clone()))
+        mark.push("]")
+        sqlite_exec(inbox.db, "UPDATE guidance SET stale=1 WHERE id=?", mark)?
     }
-    let allowed = (rows.contains("\"state\":\"pending\"") && (state == "accepted" || state == "rejected")) || (rows.contains("\"state\":\"accepted\"") && (state == "dispatched" || state == "failed" || state == "uncertain" || state == "rejected" || state == "cancelled")) || (rows.contains("\"state\":\"uncertain\"") && (state == "dispatched" || state == "failed" || state == "cancelled"))
+    if state == "accepted" && stale {
+        require(reapprove, "stale revision requires reapproval")?
+    }
+    let allowed = (row.state == "pending" && (state == "accepted" || state == "rejected")) || (row.state == "accepted" && (state == "dispatched" || state == "failed" || state == "uncertain" || state == "rejected" || state == "cancelled")) || (row.state == "uncertain" && (state == "dispatched" || state == "failed" || state == "cancelled"))
     require(allowed, "invalid transition")?
     let stamp = wall_seconds() * 1_000_000_000
     let p = "["
-    p.push(std.json.encode(state)); p.push(",")
+    p.push(std.json.encode(state.clone())); p.push(",")
     std.text.push_i64(mut p, stamp); p.push(",")
-    p.push(std.json.encode(outcome)); p.push(",")
-    p.push(std.json.encode(ident.clone())); p.push("]")
-    sqlite_exec(inbox.db, "UPDATE guidance SET state=?,updated=?,outcome=? WHERE id=?", p)?
+    p.push(std.json.encode(outcome.clone())); p.push(",")
+    p.push(std.json.encode(ident.clone())); p.push(",")
+    std.text.push_i64(mut p, expected); p.push("]")
+    sqlite_exec(inbox.db, "UPDATE guidance SET state=?,updated=?,outcome=? WHERE id=? AND updated=?", p)?
     sqlite_query(inbox.db, "SELECT id,label,alias,revision,message,stamp,updated,state,outcome,stale FROM guidance WHERE id=?", encode_one(ident))?
 }

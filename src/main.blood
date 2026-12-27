@@ -159,7 +159,7 @@ priv fn run_coordinator(state: str, home: str) -> u8 needs { std.sys.Stdio, std.
     let text = raw.to_str() catch { _ => return 1 }
     let job = std.json.decode<CoordJob>(text) catch { _ => { std.sys.Stdio.eprintln("invalid coordinator command"); return 1 } }
     if job.action == "queue" {
-        let rows = coordinator_queue(inbox) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
+        let rows = coordinator_queue(inbox, job.offset) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
         std.sys.Stdio.write_out(rows) ?? ()
         0
     } else if job.action == "publish" {

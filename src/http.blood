@@ -46,13 +46,53 @@ priv fn handle_conn(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd) needs { s
             write_http(conn, 413, "text/plain", "too large", [])
             return
         }
-        if find_headers_end(buf) is .Some(_) { break }
+        if find_headers_end(buf) is .Some(end) {
+            let raw_head = buf.to_str() ?? ""
+            match parse_http(raw_head) {
+                .Err(code) => {
+                    write_http(conn, code, "text/plain", "bad request", [])
+                    return
+                }
+                .Ok(req) => {
+                    let length = content_length(req) catch {
+                        _ => {
+                            write_http(conn, 400, "text/plain", "bad request", [])
+                            return
+                        }
+                    }
+                    if length > MAX_HTTP_BODY {
+                        write_http(conn, 413, "text/plain", "too large", [])
+                        return
+                    }
+                    while buf.len() < end + length {
+                        if std.sys.Clock.now() - start > 15_000_000_000 { return }
+                        let more = std.os.recv(conn, mut slice) catch { _ => return }
+                        if more == 0 { break }
+                        buf.push_bytes(slice[0..more])
+                        if buf.len() > MAX_HTTP_BODY + 8192 {
+                            write_http(conn, 413, "text/plain", "too large", [])
+                            return
+                        }
+                    }
+                    if buf.len() < end + length {
+                        write_http(conn, 400, "text/plain", "bad request", [])
+                        return
+                    }
+                    route(mut rt, cfg, conn, req, buf)
+                    return
+                }
+            }
+        }
     }
-    let raw = buf.to_str() ?? ""
-    match parse_http(raw) {
-        .Err(code) => write_http(conn, code, "text/plain", "bad request", [])
-        .Ok(req) => route(mut rt, cfg, conn, req, buf)
+    write_http(conn, 400, "text/plain", "bad request", [])
+}
+
+priv fn content_length(req: HttpReq) -> u64 fails { Rejected } {
+    if header(req, "content-length") is .Some(raw) {
+        return std.num.parse_u64(raw.trim()) catch { _ => fail reject("invalid content-length") }
     }
+    require(req.method == "GET", "missing content-length")?
+    0
 }
 
 struct HttpReq {

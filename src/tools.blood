@@ -110,7 +110,7 @@ priv fn dispatch_inner(rt: Runtime, name: str, raw: str) -> str needs { std.sys.
         require(a.artifact == "demo.placeholder" && a.suggestion.len() > 0 && a.suggestion.len() <= 2000, "invalid request")?
         require(!has_forbidden_text(a.suggestion), "invalid request")?
         recover_proposals(rt.store.root)?
-        return "{\"status\":\"pending_review\",\"receipt\":\"synthetic\"}"
+        return persist_proposal(rt.store, a)?
     }
     if name == "workspace_list" {
         let a = std.json.decode<ListArgs>(raw) catch { _ => fail reject("invalid request") }
@@ -255,16 +255,51 @@ priv fn search_json(files: Vec<FileRec>, query: str) -> str {
     s
 }
 
-pub fn recover_proposals(root: str) needs { std.sys.Fs } fails { Rejected } {
+pub fn recover_proposals(root: str) needs { std.sys.Fs, Native } fails { Rejected } {
     let dir = join_path(root, "pending")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
     let _ = std.sys.Fs.lstat(dir) catch { _ => return }
     let entries = std.sys.Fs.list(dir) catch { _ => fail reject("proposal store unavailable") }
     for e in entries {
         if e.name.starts_with(".new-") {
-            // leftover temp files from interrupted hard-link commits
+            // leftover temp files from interrupted commits are ignored for listing
+            // and do not count as completed receipts.
             let _ = e
         }
     }
+}
+
+priv fn persist_proposal(store: Store, args: ProposeArgs) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    let expected = "407a4a1b7c5dd867918c458cec851d3fc704abafbe4b4d5f39b8b5238f4b5419"
+    // demo artifact hash is computed from the synthetic text at runtime
+    let text = "Synthetic placeholder artifact. No real project data."
+    require(args.base_sha256 == sha256_hex(std.bytes.of_str(text))?, "invalid request")?
+    let _ = expected
+    let payload = std.json.encode(args)
+    let receipt = sha256_hex(std.bytes.of_str(payload))?
+    let dir = join_path(store.root, "pending")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    let final_path = join_path(dir, "${receipt}.json")
+    let existing = std.sys.Fs.read_regular_bounded_nofollow(final_path, 32_768) catch { _ => std.bytes.Bytes.new() }
+    if existing.len() > 0 {
+        require(bytes_to_str(existing)? == payload, "idempotency conflict")?
+        let s = "{\"status\":\"pending_review\",\"receipt\":"
+        s.push(std.json.encode(receipt))
+        s.push("}")
+        return s
+    }
+    let entries = std.sys.Fs.list(dir) catch { _ => fail reject("proposal store unavailable") }
+    let count: u64 = 0
+    for e in entries {
+        if e.name.ends_with(".json") { count += 1 }
+    }
+    require(count < 128, "proposal queue full")?
+    std.sys.Fs.write_durable(final_path, std.bytes.of_str(payload), .Stable) catch { _ => fail reject("proposal store unavailable") }
+    let _ = Native.chmod(std.bytes.of_str(final_path), 0o600)
+    let s = "{\"status\":\"pending_review\",\"receipt\":"
+    s.push(std.json.encode(receipt))
+    s.push("}")
+    s
 }
 
 pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
