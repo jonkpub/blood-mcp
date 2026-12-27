@@ -261,16 +261,45 @@ priv fn compiler_env(cwd: str) -> Vec<str> {
 pub fn materialize_snapshot(store: Store, rev: str, files: Vec<FileRec>) -> str needs { std.sys.Fs, Native } fails { Rejected } {
     let root = join_path(store.root, "compiler-cache")
     let _ = Native.mkdir_0700(std.bytes.of_str(root))
-    let work = join_path(root, rev)
+    let key = snapshot_cache_key(rev, files)?
+    let work = join_path(root, key)
+    clear_tree(work.clone(), 0)?
     let _ = Native.mkdir_0700(std.bytes.of_str(work))
     let db = work.clone()
     db.push("-db")
+    clear_tree(db.clone(), 0)?
     let _ = Native.mkdir_0700(std.bytes.of_str(db))
     for f in files {
         require(!f.path.contains("..") && !f.path.starts_with("/"), "unreviewed path")?
         write_nested(work, f.path, f.data)?
     }
     work
+}
+
+priv fn snapshot_cache_key(rev: str, files: Vec<FileRec>) -> str needs { Native } fails { Rejected } {
+    let acc = rev.clone()
+    for f in files {
+        acc.push("\n")
+        acc.push(f.path)
+        acc.push("=")
+        acc.push(sha256_hex(std.bytes.of_str(f.data))?)
+    }
+    let digest = sha256_hex(std.bytes.of_str(acc))?
+    let key = rev.clone()
+    key.push("-")
+    key.push(digest[0..16].clone())
+    key
+}
+
+priv fn clear_tree(path: str, depth: u64) needs { std.sys.Fs } fails { Rejected } {
+    require(depth <= 16, "compiler snapshot unavailable")?
+    let entries = std.sys.Fs.list(path) catch { _ => return }
+    for e in entries {
+        let child = join_path(path, e.name)
+        if e.kind is .Dir { clear_tree(child.clone(), depth + 1)? }
+        std.sys.Fs.remove(child) ?? ()
+    }
+    if depth > 0 { std.sys.Fs.remove(path) ?? () }
 }
 
 priv fn write_nested(root: str, rel: str, data: str) needs { std.sys.Fs, Native } fails { Rejected } {

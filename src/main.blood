@@ -282,7 +282,7 @@ pub fn owner_backup(store: Store) needs { std.sys.Fs, Native } fails { Rejected 
     let dest = join_path(store.root, "backup")
     let _ = Native.mkdir_0700(std.bytes.of_str(dest))
     copy_tree(store.repo, join_path(dest, "review.git"), 0)?
-    for name in ["agents.sqlite", "audit.jsonl", "audit.head", "audit.hmac", "oauth.json", "revoked.txt", "schema.json", "project.json"] {
+    for name in ["agents.sqlite", "audit.jsonl", "audit.jsonl.1", "audit.head", "audit.hmac", "oauth.json", "revoked.txt", "schema.json", "project.json"] {
         let src = join_path(store.root, name)
         let _ = std.sys.Fs.lstat(src) catch { _ => continue }
         std.sys.Fs.copy_file(src, join_path(dest, name)) ?? 0
@@ -294,8 +294,13 @@ pub fn owner_restore(state: str, src: str) needs { std.sys.Fs, Native } fails { 
     copy_tree(join_path(src, "review.git"), join_path(state, "review.git"), 0)?
     for name in ["agents.sqlite", "audit.jsonl", "audit.head", "audit.hmac"] {
         let from = join_path(src, name)
-        let _ = std.sys.Fs.lstat(from) catch { _ => continue }
-        std.sys.Fs.copy_file(from, join_path(state, name)) ?? 0
+        let dest = join_path(state, name)
+        let present = std.sys.Fs.lstat(from) catch { _ => {
+            if name == "audit.head" { std.sys.Fs.remove(dest) ?? () }
+            continue
+        } }
+        let _ = present
+        std.sys.Fs.copy_file(from, dest) ?? 0
     }
 }
 

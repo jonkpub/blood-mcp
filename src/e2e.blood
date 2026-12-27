@@ -668,6 +668,22 @@ priv fn http_tool_session(port: u16, token: str, session: str, name: str, args: 
     http_post_session(port, token, session, payload)
 }
 
+priv fn exercise_audit_rotation(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.sys.Env } {
+    let log = join_path(state, "audit.jsonl")
+    let rotated = join_path(state, "audit.jsonl.1")
+    std.sys.Fs.rename(log.clone(), rotated) ?? ()
+    let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("rotate stdio") }
+    let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("rotate init") } }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("rotate ready") } }
+    if !call_ok(mut child, "workspace_list", "{}") { child.abort(); return fail_msg("rotate list") }
+    child.close_stdin()
+    let closed = child.close() catch { _ => return fail_msg("rotate close") }
+    let _ = closed
+    if run_ok(bin, ["audit-verify", state.clone()], root, "") != 0 { return fail_msg("rotate verify") }
+    if run_ok(bin, ["health", state.clone()], root, "") != 0 { return fail_msg("rotate health") }
+    0
+}
+
 priv fn exercise_cross_process_audit(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let a = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("audit proc a") }
     let b = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientB", "--allow-write"], root) catch { _ => { a.abort(); return fail_msg("audit proc b") } }
@@ -720,6 +736,7 @@ priv fn exercise_audit_health_portability(root: str, bin: str) -> u8 needs { std
     if run_ok(bin, ["health", state.clone()], root, "") == 0 { return fail_msg("health tamper") }
     std.sys.Fs.write_durable(log.clone(), original, .Stable) ?? ()
     if run_ok(bin, ["health", state.clone()], root, "") != 0 { return fail_msg("health restored") }
+    if exercise_audit_rotation(state, root, bin) != 0 { return 1 }
     if exercise_cross_process_audit(state, root, bin) != 0 { return 1 }
     if run_ok(bin, ["rollback", state.clone()], root, "") == 0 { return fail_msg("rollback missing backup") }
     let export = std.os.temp_dir(std.sys.temp_dir(), "blood-export") catch { _ => return fail_msg("export temp") }
