@@ -112,73 +112,12 @@ priv fn finish_rollback(state: str, home: str, before: str) -> str needs { std.s
 }
 
 pub fn export_state(state: str, home: str, dest: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
-    require(!store_exists(dest), "export destination must be empty")?
-    let store = open_store(state, home, false)?
-    let _ = audit_verify(store, join_path(state, "audit.jsonl"))?
-    let made = Native.mkdir_0700(std.bytes.of_str(dest))
-    require(made == 0 || made == 1, "cannot create export")?
-    copy_tree(store.repo, join_path(dest, "review.git"), 0)?
-    for name in ["agents.sqlite", "audit.jsonl", "audit.head", "schema.json", "project.json", "legacy-history.txt"] {
-        let src = join_path(state, name)
-        let _ = std.sys.Fs.lstat(src) catch { _ => continue }
-        std.sys.Fs.copy_file(src, join_path(dest, name)) ?? 0
-        let _ = Native.chmod(std.bytes.of_str(join_path(dest, name)), 0o600)
-    }
-    // Keys and OAuth material stay owner-managed and are not exported into portable bundles.
-    let report = join_path(dest, "export.json")
-    let body = "{\"schema\":"
-    std.text.push_u64(mut body, read_schema_version(state))
-    body.push(",\"main\":")
-    body.push(std.json.encode(store.main))
-    body.push(",\"project\":")
-    body.push(std.json.encode(store.project.id))
-    body.push(",\"keys_exported\":false}")
-    write_private_text(report, body)?
-    body
+    let _ = state; let _ = home; let _ = dest
+    fail reject("reviewed portable export required")
 }
-
 pub fn import_state(src: str, dest: str, home: str, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
-    require(Native.private_dir(std.bytes.of_str(src)) == 0, "import source unavailable")?
-    require(!store_exists(dest), "refusing to reinitialize an existing store")?
-    let report = read_private(join_path(src, "export.json"), 4096)?
-    if dry_run {
-        let s = "{\"status\":\"dry_run\",\"export\":"
-        s.push(bytes_to_str(report)?)
-        s.push("}")
-        return s
-    }
-    let made = Native.mkdir_0700(std.bytes.of_str(dest))
-    require(made == 0 || made == 1, "cannot create state")?
-    copy_tree(join_path(src, "review.git"), join_path(dest, "review.git"), 0)?
-    for name in ["agents.sqlite", "schema.json", "project.json", "legacy-history.txt"] {
-        let from = join_path(src, name)
-        let _ = std.sys.Fs.lstat(from) catch { _ => continue }
-        std.sys.Fs.copy_file(from, join_path(dest, name)) ?? 0
-    }
-    // Preserve the previous chain as archive evidence only. Never copy old-key HMAC rows
-    // into the live log, and never claim continuity under the fresh owner key.
-    let archived = join_path(src, "audit.jsonl")
-    let archive_bytes = std.sys.Fs.read_regular_bounded_nofollow(archived, 8_388_608) catch { _ => std.bytes.Bytes.new() }
-    if archive_bytes.len() > 0 {
-        std.sys.Fs.copy_file(archived, join_path(dest, "audit.archive.jsonl")) ?? 0
-        let _ = Native.chmod(std.bytes.of_str(join_path(dest, "audit.archive.jsonl")), 0o600)
-    }
-    let archive_sha = sha256_hex(archive_bytes.view_of())?
-    let archived_records = count_audit_lines(archive_bytes)
-    let _ = load_or_create_hmac(dest, true)?
-    audit_ensure(dest)?
-    let store = open_store(dest, home, false)?
-    let audit = audit_open(dest)
-    audit_write(mut audit, store, audit_archive_provenance(archive_sha, archived_records))
-    let verified = audit_verify(store, join_path(dest, "audit.jsonl"))?
-    let s = "{\"status\":\"imported\",\"main\":"
-    s.push(std.json.encode(store.main))
-    s.push(",\"project\":")
-    s.push(std.json.encode(store.project.id))
-    s.push(",\"new_audit_key\":true,\"audit_continuity\":false,\"archive\":\"audit.archive.jsonl\",\"audit\":")
-    s.push(verified)
-    s.push("}")
-    s
+    let _ = src; let _ = dest; let _ = home; let _ = dry_run
+    fail reject("reviewed portable import required")
 }
 
 priv fn count_audit_lines(data: std.bytes.Bytes) -> u64 {

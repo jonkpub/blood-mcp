@@ -672,6 +672,7 @@ priv fn exercise_audit_rotation(state: str, root: str, bin: str) -> u8 needs { s
     let log = join_path(state, "audit.jsonl")
     let rotated = join_path(state, "audit.jsonl.1")
     std.sys.Fs.rename(log.clone(), rotated) ?? ()
+    write_private(log, "")
     let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("rotate stdio") }
     let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("rotate init") } }
     notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("rotate ready") } }
@@ -743,13 +744,9 @@ priv fn exercise_audit_health_portability(root: str, bin: str) -> u8 needs { std
     let imported = std.os.temp_dir(std.sys.temp_dir(), "blood-import") catch { _ => return fail_msg("import temp") }
     std.sys.Fs.remove(export.clone()) ?? ()
     std.sys.Fs.remove(imported.clone()) ?? ()
-    if run_ok(bin, ["export", state.clone(), export.clone()], root, "") != 0 { return fail_msg("export") }
-    if std.sys.Fs.exists(join_path(export, "audit.hmac")) catch { _ => false } { return fail_msg("export key") }
-    if run_ok(bin, ["import", export, imported.clone()], root, "") != 0 { return fail_msg("import") }
-    if run_ok(bin, ["audit-verify", imported.clone()], root, "") != 0 { return fail_msg("import audit") }
-    let health = capture_home(bin, ["health", imported.clone()], root) catch { _ => return fail_msg("import health") }
-    if !health.contains("\"ok\":true") { return fail_msg("import health body") }
-    if !(std.sys.Fs.exists(join_path(imported, "audit.archive.jsonl")) catch { _ => false }) { return fail_msg("import archive") }
+    if run_ok(bin, ["export", state.clone(), export.clone()], root, "") == 0 { return fail_msg("unreviewed portable export") }
+    if run_ok(bin, ["import", export, imported.clone()], root, "") == 0 { return fail_msg("unreviewed portable import") }
+
     0
 }
 

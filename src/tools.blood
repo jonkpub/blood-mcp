@@ -69,6 +69,10 @@ struct CallerArgs { name: str, path: str, revision: str = "" }
 
 pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     require(tool_allowed(rt.principal, name), "permission denied")?
+    // Operations whose result is not projected by path are restricted to full project access.
+    if rt.principal.read_prefixes.len() > 0 || rt.principal.write_prefixes.len() > 0 {
+        require(name != "workspace_branch" && name != "workspace_changes" && name != "workspace_op_status" && name != "task_status" && name != "agent_status", "permission denied")?
+    }
     if rt.http { recheck_principal(mut rt.auth, rt.store.root, rt.principal.clone())? }
     let lock_path = join_path(rt.store.root, "bridge.lock")
     let lock = std.sys.Fs.lock_path_within(lock_path, std.time.millis(LOCK_TIMEOUT_MS)) catch { _ => fail reject("busy") }
@@ -83,14 +87,14 @@ pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str need
 }
 
 priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
-    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "intent")
+    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "intent")?
     let outcome = try { dispatch_inner(mut rt, name, arguments_raw)? } catch {
         err => {
-            audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "rejected")
+            audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "rejected")?
             fail err
         }
     }
-    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "ok")
+    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "ok")?
     outcome
 }
 
@@ -292,9 +296,7 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
 
 priv fn task_status(store: Store, args: TaskArgs) -> str needs { std.sys.Fs, Native } fails { Rejected } {
     require(is_hex64(args.job), "invalid request")?
-    if args.cancel {
-        return cancel_job_public(store, args.job)?
-    }
+    require(!args.cancel, "permission denied")?
     let path = join_path(join_path(store.root, "jobs"), args.job)
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) catch { _ => fail reject("unknown task") }
     bytes_to_str(data)?

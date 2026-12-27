@@ -77,11 +77,13 @@ fn valid_message(m: &Value) -> bool {
 }
 fn refused(code: u16) -> Reply { Reply { status: code, message: None } }
 fn is_mutating_call(message: &Value) -> bool {
-    if message.get("method").and_then(Value::as_str) != Some("tools/call") { return false }
-    match message.pointer("/params/name").and_then(Value::as_str) {
-        Some("workspace_apply" | "workspace_revert" | "propose" | "workspace_branch" | "agent_guidance_submit" | "blood_test" | "blood_build" | "blood_wasm") => true,
-        Some("task_status") => message.pointer("/params/arguments/cancel").and_then(Value::as_bool) == Some(true),
-        _ => false,
+    match message.get("method").and_then(Value::as_str) {
+        Some("initialize" | "ping" | "tools/list" | "resources/list" | "resources/read" | "server/discover") => false,
+        Some("tools/call") => !matches!(message.pointer("/params/name").and_then(Value::as_str),
+            Some("workspace_list" | "workspace_read" | "workspace_history" | "workspace_search" |
+                "workspace_diff" | "workspace_preview" | "workspace_symbols" | "workspace_callers" |
+                "workspace_diagnostics" | "agent_status" | "agent_guidance_status")),
+        _ => true,
     }
 }
 fn sha256_hex(data: &[u8]) -> String { hex::encode(Sha256::digest(data)) }

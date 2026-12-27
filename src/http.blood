@@ -192,12 +192,15 @@ priv fn gate_request(mut rt: Runtime, cfg: HttpConfig, req: HttpReq, unix: bool,
             return 403
         }
         if header(req, "x-blood-iroh-peer") is .Some(peer_id) {
-            if !peer_bound(rt.store.root, peer_id, principal.identity.client_id) {
+            if !peer_label_bound(rt.store.root, peer_id, principal.identity.client_id, principal.identity.label) {
                 reply_close(fd, 403, "text/plain", "forbidden", [])
                 return 403
             }
             rt.peer = peer_id
             rt.transport = "iroh"
+        } else {
+            reply_close(fd, 403, "text/plain", "forbidden", [])
+            return 403
         }
     }
     rt.principal = principal
@@ -230,6 +233,17 @@ pub fn peer_tuple_bound(state: str, peer: str, client_id: str) -> bool needs { s
         if p.id == peer && p.client_id == client_id { return true }
     }
     false
+}
+
+priv fn peer_label_bound(state: str, peer: str, client_id: str, label: str) -> bool needs { std.sys.Fs, Native } {
+    let raw = read_private(join_path(state, "peers.json"), 16_384) catch { _ => return false }
+    let parsed = std.json.decode<PeerFile>(bytes_to_str(raw) ?? "") catch { _ => return false }
+    if parsed.peers.len() > 32 { return false }
+    let matches: u64 = 0
+    for p in parsed.peers {
+        if p.id == peer && p.client_id == client_id && p.label == label { matches += 1 }
+    }
+    matches == 1
 }
 
 priv fn reply_close(fd: i32, status: u16, ctype: str, body: str, extra: [(str, str)]) needs { std.os.Libc } {
@@ -501,6 +515,8 @@ priv fn latest_session(sessions: Map<str, SessionRec>, principal: str) -> str {
 priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource> needs { std.sys.Process, std.sys.Fs, Native } {
     let _ = cursor
     let items = Vec.new<mcp.Resource>()
+    if !has_scope(rt.principal.scopes, "blood.read") { return mcp.Page { items, next_cursor: .None } }
+    let _ = audit_verify(rt.store, join_path(rt.store.root, "audit.jsonl")) catch { _ => return mcp.Page { items, next_cursor: .None } }
     let ids = history(rt.store, rt.principal.identity.label) catch { _ => [] }
     if ids.len() > 0 {
         let files = snapshot(rt.store.repo, ids[0]) catch { _ => [] }
@@ -514,6 +530,8 @@ priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource
 }
 
 priv fn read_resource(rt: Runtime, uri: str) -> str needs { std.sys.Process, std.sys.Fs, Native } fails { Rejected } {
+    require(has_scope(rt.principal.scopes, "blood.read"), "not found")?
+    audit_verify(rt.store, join_path(rt.store.root, "audit.jsonl"))?
     if uri.starts_with("blood://workspace-revision/") {
         let rest = uri[27..uri.len()]
         let slash = rest.find("/") catch { _ => fail reject("not found") }

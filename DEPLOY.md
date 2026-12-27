@@ -26,13 +26,13 @@ The manifest must be reviewed (`"reviewed": true`), list every file hash, and po
 ## Staged cutover
 
 1. Leave the current service running.
-2. Export or back up owner state. Review the dry-run report: `./blood-mcp migrate-dry-run STATE`.
+2. Back up owner state. Review the dry-run report: `./blood-mcp migrate-dry-run STATE`.
 3. Verify clients against a disposable synthetic fixture, not production data.
 4. Migrate transactionally: `./blood-mcp migrate STATE`. Confirm `./blood-mcp health STATE` and `./blood-mcp audit-verify STATE`. Health and migrate fail closed if the audit log is missing, truncated, malformed, or fails HMAC verification. The expected audit head is stored separately in `audit.head`.
 5. Switch the proxy or socket only after health gates pass.
 6. Keep the previous store for rollback: `./blood-mcp rollback STATE`.
 
-Unresolved guidance stays pending or is marked stale. Migration does not auto-approve guidance and does not invent a new audit chain from a copied HMAC key. Portable export omits audit keys and OAuth secrets; import mints a fresh owner-managed audit key, archives the previous log as `audit.archive.jsonl`, and starts a new chain with a provenance genesis entry. HTTP clients with `read_prefixes` / `write_prefixes` are confined on list, search, read, resources, diff, preview, symbols, callers, diagnostics, compiler snapshots, and AGENTS inheritance.
+Unresolved guidance stays pending or is marked stale. Migration does not auto-approve guidance and does not invent a new audit chain from a copied HMAC key. Whole-store portable export/import is unavailable. Transfer only an explicitly reviewed allowlist of project files and pending guidance to a fresh state with a new audit key/head; keep old audit evidence privately and separately. Unanchored legacy state is not automatically adopted. Preserve trusted audit-head checkpoints independently. The audit log supports one bounded rotation; stop and perform owner-reviewed archival before capacity is reached. HTTP clients with `read_prefixes` / `write_prefixes` are confined on list, search, read, resources, diff, preview, symbols, callers, diagnostics, compiler snapshots, and AGENTS inheritance. Whole-revision metadata operations that cannot be safely projected are limited to unrestricted project clients.
 
 ## Credential rotation
 
@@ -40,4 +40,4 @@ Reload `oauth.json` keys by `kid`, replace `revoked.txt`, and rotate access-toke
 
 ## Execution jobs
 
-`blood_test`, `blood_build`, and `blood_wasm` stay disabled unless the owner sets `BLOOD_MCP_EXEC=1` **and** a user/network/pid namespace sandbox is available. If isolation is missing, the tools fail closed.
+`blood_test`, `blood_build`, and `blood_wasm` remain disabled until verified filesystem, network, and process isolation is implemented. A user/network/pid namespace alone is not sufficient.
