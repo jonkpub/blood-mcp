@@ -1,0 +1,50 @@
+# Blood MCP private Iroh adapter (candidate)
+
+This standalone Rust adapter is a source-only add-on for the separately published sanitized Blood MCP reference. It is not a generic TCP tunnel, not an agent service, and does not contain project content, endpoint credentials, signing keys or tokens. It has no built-in OAuth issuer and never automatically publishes or connects endpoint credentials.
+
+## Protocol and constraints
+- Pinned Iroh 1.7.0. Each client and service has its own Ed25519 endpoint key. The client receives the service's EndpointAddr and independently pins the service public ID (contains its public ID and routing information); the service admits only IDs explicitly registered in its owner-maintained allowlist. A connection must complete the authenticated handshake, match the fixed ALPN and pass peer allowlist before any request is acted on. TLS ticket cache disabled; code does not enter 0-RTT, and refuses received early-data streams.
+- Every bounded, length-limited QUIC request contains only a short-lived application access token, negotiated MCP version and JSON-RPC message. It forwards POST to a fixed localhost 8716 /mcp endpoint with an owner-configured Host, without redirects, arbitrary URLs, caller-supplied HTTP headers, proxy, shell, filesystem or service commands. Unregistered methods or unexpected request fields are rejected.
+- The Python Blood MCP server must be the existing **stateless_http=True, json_response=True** version. Each MCP request uses a fresh Iroh connection and one bidirectional stream. STDIO side supports newline-delimited MCP, initialize, initialized notification, ping, tools/list/call and cancellation notification. It tracks the negotiated MCP version. Stateless backend has no HTTP session ID and does not require DELETE session termination; this adapter is **not compatible with stateful Streamable HTTP, SSE-only or generic MCP services**. It intentionally does not implement remote server notifications or streamed partial results.
+- Existing Blood OAuth checks (issuer/audience/subject/client/scopes, expiry, revocation) still run for every backend POST; Iroh authentication is a separate condition, not a substitute. Backend is plaintext **only loopback on the isolated owner host**; Iroh QUIC encrypts the peer segment. Do not co-locate untrusted processes with the loopback listener/state. Backend service owner and coordinator must not share filesystem/command identity with untrusted model runtime. Bind Python server to loopback and firewall/ACL it; only intended bridge may reach it. If those conditions cannot be met, don't deploy.
+- Bound concurrent connections (8), per-connection streams (256), request frame 512 KiB, response 4 MiB, per-phase deadline 20s. No automatic retry after uncertain write. Replaying an identical CAS write fails the stale revision gate, and guidance/proposal replay is idempotent; a fresh authorized request may still make a new edit. Revocation is independent at both layers. This is an extra transport filter, not a complete security audit or production DoS solution.
+
+## Build and run synthetic test
+Use an official Rust toolchain capable of building Iroh 1.7.0 (the candidate build environment used Rust 1.101.0), and the separately published sanitized Blood MCP code/requirements.
+    
+    cargo build --locked
+    cargo test --locked
+    python verify_iroh.py target/debug/blood-mcp-iroh /path/to/sanitized-blood-mcp
+
+The test creates temporary throwaway endpoint identities and RSA signing key, initializes synthetic state, starts the actual Blood server on loopback port 8716, launches an Iroh endpoint with no relay/address-discovery service, and uses the official MCP SDK STDIO entry point. It refuses to run if 8716 is already in use. It does not connect external agents, relay service or a live workspace. Test output omits generated IDs/tokens.
+
+## Owner-controlled enrollment after independent review
+Run only on authorized devices. Use separate mode-0700 directories outside the repository and avoid shared bot home directories; never paste private keys or JWTs into conversations. Make sure the intended agent can run a supported custom STDIO MCP executable. A shared Bot app can be accessible to other Bots on the account, so do not use a shared or broad account if only one Bot should be able to reach the project.
+
+1. Build the same audited, pinned candidate on the owner-controlled service and intended client.
+2. **On intended client:** generate its endpoint identity. This writes a new mode-0600 private file and prints only the public Endpoint ID.
+    
+        umask 077
+        blood-mcp-iroh keygen /private/client/client.key
+    
+   Do not transmit the key. Transfer the displayed **public ID only** securely to the owner. The client may be GrokBot; use a separate client identity rather than reusing another model's secret.
+3. **On owner host:** generate a different service endpoint key. Register the exact expected client public ID in a private owner-managed allowlist file, one ID per line. Confirm provenance out of band. Separately create an approved project-scoped OAuth client registration in the existing issuer/backend configuration; the endpoint key does not grant application authorization.
+    
+        blood-mcp-iroh keygen /private/service/service.key
+        # Write verified client public ID(s) to /private/service/allowed.txt, mode 0600.
+        # Start existing Blood MCP HTTP mode on 127.0.0.1:8716 with private OAuth configuration.
+        blood-mcp-iroh serve /private/service/service.key /private/service/allowed.txt project.example.invalid relay
+    
+   Replace the example hostname with the exact approved resource URL host in oauth.json. Serve prints service EndpointAddr JSON (public ID plus routing addresses). Capture in a protected address file, transfer only that JSON privately to the authorized client; verify its actual server ID against separately exchanged owner public ID before use; client command independently requires that same verified ID. For same-host synthetic connectivity testing use local mode (explicit loopback address only, no relay/discovery preset); remote relay/discovery mode may contact configured Iroh infrastructure and reveal metadata such as endpoint and network addressing, not decrypted traffic. Do not enable relay until owner explicitly approves use and terms.
+4. Use a distinct short-lived project OAuth access token from a legitimate owner-configured issuer and intended agent credential facility. Place it in mode-0600 file owned by agent adapter process, outside repository. Do not pass token value on command line. Adapter checks file ownership/permissions, size, no symlink, and re-reads the token on each request; external trusted OAuth refresh/rotation provisioning remains operator responsibility. File contains a single bearer access token, not a signing key. The app must support local executable custom MCP setup under intended scoped identity.
+    
+        blood-mcp-iroh stdio /private/client/client.key /private/client/server-address.json <expected-server-public-id> /private/client/access.token relay
+    
+   Register this command and argument list as the intended client's custom STDIO MCP app, not as an arbitrary shell command. The literal example paths are placeholders. Verify actual capabilities with synthetic workspace before connecting actual project.
+5. Revoke the client by removing its public ID from service allowlist then restart adapter. Revoke application token and client registration independently at OAuth issuer/backend. Stop adapter during emergency revocation to close current connections; service startup loads static allowlist.
+    
+The public source has no real endpoints, credentials or enrollment. Actual remote relay traversal, external agent account connection and private workspace enrollment require further independent verification and approval. No license grant over generated code is implied; dependencies are separately installed under their upstream licenses.
+
+Official references: https://docs.iroh.computer/deployment/security-privacy ; https://docs.rs/iroh/1.7.0/iroh/endpoint/struct.Connection.html ; https://docs.rs/iroh/1.7.0/iroh/endpoint/struct.Builder.html ; https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization .
+
+Local test and build passed on Linux; rustls ring provider is used (upstream emits a deprecation warning because ring does not support post-quantum algorithms; no post-quantum security claim). Remote relay mode remains unverified.

@@ -1,0 +1,9 @@
+target/
+*.key
+*.token
+*.pem
+*.sqlite*
+*address.json
+allowed.txt
+.env*
+*.zip
