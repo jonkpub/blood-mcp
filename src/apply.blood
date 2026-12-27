@@ -10,7 +10,7 @@ pub struct Change {
     pub destination: str = ""
 }
 
-pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Change>, dry_run: bool, idem: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+pub fn apply_changes(store: Store, principal: Principal, label: str, revision: str, changes: Vec<Change>, dry_run: bool, idem: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
     require(changes.len() >= 1 && changes.len() <= 24, "invalid request")?
     let request_digest = sha256_hex(std.bytes.of_str(std.json.encode(changes)))?
     if idem.len() > 0 {
@@ -27,6 +27,7 @@ pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Chang
     let touched = Vec.new<str>()
     for op in changes {
         require(path_ok(op.path, true) || path_ok_project(store.project, op.path, true), "protected or unknown root")?
+        require(path_allowed(principal, op.path, true), "permission denied")?
         require(!contains_str(touched, op.path), "invalid request")?
         touched.push(op.path.clone())
         if op.action == "create" {
@@ -49,6 +50,7 @@ pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Chang
             files = put_file(files, op.path, text)
         } else if op.action == "rename" {
             require(path_ok(op.destination, true) || path_ok_project(store.project, op.destination, true), "protected or unknown root")?
+            require(path_allowed(principal, op.destination, true), "permission denied")?
             require(!contains_str(touched, op.destination), "invalid request")?
             let cur = file_map_get(files, op.path) ?? fail reject("file conflict")
             require(sha256_hex(std.bytes.of_str(cur))? == op.sha256, "file conflict")?
@@ -130,6 +132,20 @@ pub fn op_status(store: Store, label: str, key: str) -> str needs { std.sys.Fs, 
         return prev[65..prev.len()].clone()
     }
     "{\"status\":\"unknown\"}"
+}
+
+priv fn require_changed_writable(principal: Principal, current: Vec<FileRec>, target: Vec<FileRec>) fails { Rejected } {
+    for f in current {
+        let next = file_map_get(target, f.path) ?? ""
+        if next != f.data || file_map_get(target, f.path) is .None {
+            require(path_allowed(principal, f.path, true), "permission denied")?
+        }
+    }
+    for f in target {
+        if file_map_get(current, f.path) is .None {
+            require(path_allowed(principal, f.path, true), "permission denied")?
+        }
+    }
 }
 
 priv fn encode_apply(revision: str, parent: str, status: str, changed: Vec<str>) -> str {
@@ -242,12 +258,13 @@ priv fn enforce_quota(store: Store, label: str) needs { Native, std.sys.Process,
     require(ids.len() <= 400, "client history quota exceeded")?
 }
 
-pub fn revert_to(store: Store, label: str, revision: str, target: str) -> str needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
+pub fn revert_to(store: Store, principal: Principal, label: str, revision: str, target: str) -> str needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
     let ids = history(store, label)?
     require(revision == ids[0], "revision conflict")?
     let resolved = resolve_revision(store, label, target)?
     let files = snapshot(store.repo, resolved)?
     let current = snapshot(store.repo, revision)?
+    require_changed_writable(principal, current, files)?
     if same_files(files, current) {
         return encode_apply(revision, revision, "noop", [])
     }
@@ -259,7 +276,7 @@ pub fn revert_to(store: Store, label: str, revision: str, target: str) -> str ne
     encode_apply(new, revision, "unmerged", [])
 }
 
-pub fn undo_paths(store: Store, label: str, revision: str, target: str, paths: Vec<str>, confirm: bool) -> str needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
+pub fn undo_paths(store: Store, principal: Principal, label: str, revision: str, target: str, paths: Vec<str>, confirm: bool) -> str needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
     let ids = history(store, label)?
     require(revision == ids[0], "revision conflict")?
     let resolved = resolve_revision(store, label, target)?
@@ -269,6 +286,7 @@ pub fn undo_paths(store: Store, label: str, revision: str, target: str, paths: V
     let files = current.clone()
     for path in paths {
         require(path_ok(path, true) || path_ok_project(store.project, path, true), "protected or unknown root")?
+        require(path_allowed(principal, path, true), "permission denied")?
         // Refuse if a later commit than target changed the file, unless the caller confirmed.
         if file_changed_after(store, label, resolved, revision, path)? && !confirm {
             fail reject("file conflict")
@@ -304,11 +322,11 @@ priv fn file_changed_after(store: Store, label: str, target: str, tip: str, path
     false
 }
 
-pub fn diff_revisions(store: Store, label: str, from: str, to: str, hunks: bool, offset: u64, limit: u64) -> str needs { std.sys.Process, std.sys.Fs, Native } fails { Rejected } {
+pub fn diff_revisions(store: Store, principal: Principal, label: str, from: str, to: str, hunks: bool, offset: u64, limit: u64) -> str needs { std.sys.Process, std.sys.Fs, Native } fails { Rejected } {
     let a = resolve_revision(store, label, from)?
     let b = resolve_revision(store, label, to)?
-    let left = snapshot(store.repo, a)?
-    let right = snapshot(store.repo, b)?
+    let left = visible_files(snapshot(store.repo, a)?, principal, false)
+    let right = visible_files(snapshot(store.repo, b)?, principal, false)
     let s = "{\"from\":"
     s.push(std.json.encode(a))
     s.push(",\"to\":")

@@ -205,11 +205,31 @@ priv fn gate_request(mut rt: Runtime, cfg: HttpConfig, req: HttpReq, unix: bool,
     0
 }
 
-priv fn peer_bound(state: str, peer: str, client_id: str) -> bool needs { std.sys.Fs, Native } {
+@derive(std.Json)
+struct PeerBind {
+    id: str = ""
+    client_id: str = ""
+    label: str = ""
+}
+
+@derive(std.Json)
+struct PeerFile {
+    peers: Vec<PeerBind> = []
+}
+
+pub fn peer_bound(state: str, peer: str, client_id: str) -> bool needs { std.sys.Fs, Native } {
+    peer_tuple_bound(state, peer, client_id)
+}
+
+pub fn peer_tuple_bound(state: str, peer: str, client_id: str) -> bool needs { std.sys.Fs, Native } {
+    if peer.len() == 0 || client_id.len() == 0 { return false }
     let path = join_path(state, "peers.json")
     let raw = read_private(path, 16_384) catch { _ => return false }
-    let text = raw.to_str() ?? ""
-    text.contains(peer) && text.contains(client_id)
+    let parsed = std.json.decode<PeerFile>(bytes_to_str(raw) ?? "") catch { _ => return false }
+    for p in parsed.peers {
+        if p.id == peer && p.client_id == client_id { return true }
+    }
+    false
 }
 
 priv fn reply_close(fd: i32, status: u16, ctype: str, body: str, extra: [(str, str)]) needs { std.os.Libc } {
@@ -484,7 +504,7 @@ priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource
     let ids = history(rt.store, rt.principal.identity.label) catch { _ => [] }
     if ids.len() > 0 {
         let files = snapshot(rt.store.repo, ids[0]) catch { _ => [] }
-        for f in files {
+        for f in visible_files(files, rt.principal, false) {
             let uri = "blood://workspace/"
             uri.push(f.path)
             items.push(mcp.Resource { uri, name: f.path.clone(), mime_type: .Some("text/plain"), size: .Some(f.data.len()) })
@@ -499,11 +519,13 @@ priv fn read_resource(rt: Runtime, uri: str) -> str needs { std.sys.Process, std
         let slash = rest.find("/") catch { _ => fail reject("not found") }
         let rev = resolve_revision(rt.store, rt.principal.identity.label, rest[0..slash].clone())?
         let path = rest[slash + 1..rest.len()].clone()
+        require(path_allowed(rt.principal, path, false), "not found")?
         let files = snapshot(rt.store.repo, rev)?
         return file_map_get(files, path) ?? fail reject("not found")
     }
     require(uri.starts_with("blood://workspace/"), "not found")?
     let path = uri[18..uri.len()]
+    require(path_allowed(rt.principal, path, false), "not found")?
     let ids = history(rt.store, rt.principal.identity.label)?
     let files = snapshot(rt.store.repo, ids[0])?
     file_map_get(files, path) ?? fail reject("not found")

@@ -58,7 +58,7 @@ struct BloodVersionJson {
 pub fn blood_check(mut rt: Runtime, revision: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     let started = std.sys.Clock.now()
     let rev = resolve_revision(rt.store, rt.principal.identity.label, revision)?
-    let files = cached_snapshot(mut rt, rev)?
+    let files = visible_files(cached_snapshot(mut rt, rev)?, rt.principal, false)
     let work = materialize_snapshot(rt.store, rev, files)?
     let version = pinned_blood_version()?
     let out = run_blood(work, ["--json", "check"], COMPILER_TIMEOUT_NS)?
@@ -94,7 +94,7 @@ pub fn blood_check(mut rt: Runtime, revision: str) -> str needs { std.sys.Fs, st
     let n: u64 = 0
     for d in parsed.diagnostics {
         if n > 0 { s.push(",") }
-        s.push(diagnostic_json(d, work))
+        s.push(diagnostic_json(d, work, rt.principal))
         n += 1
         if n == 50 { break }
     }
@@ -102,21 +102,22 @@ pub fn blood_check(mut rt: Runtime, revision: str) -> str needs { std.sys.Fs, st
     bound_output(s)
 }
 
-pub fn blood_show(symbol: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Rejected } {
+pub fn blood_show(store: Store, symbol: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Native } fails { Rejected } {
     require(symbol_ok(symbol), "invalid request")?
     let started = std.sys.Clock.now()
     let version = pinned_blood_version()?
-    let out = run_blood_global(["show", "--sig", "--docs", "--json", symbol.clone()], COMPILER_TIMEOUT_NS)?
+    let cwd = show_workspace(store)?
+    let out = run_blood_in(cwd.clone(), ["show", "--sig", "--docs", "--json", symbol.clone()], COMPILER_TIMEOUT_NS, false)?
     if out.timed_out { fail reject_code("tool_timeout", "compiler timed out") }
     let parsed = std.json.decode<BloodShowJson>(out.stdout) catch { _ => fail reject_code("tool_failure", "compiler output unreadable") }
-    require(parsed.ok, parsed.message)?
+    require(parsed.ok, redact_abs(parsed.message, cwd))?
     let elapsed = (std.sys.Clock.now() - started) / 1_000_000
     let s = "{\"symbol\":"
-    s.push(std.json.encode(parsed.name))
+    s.push(std.json.encode(redact_abs(parsed.name, cwd)))
     s.push(",\"signature\":")
-    s.push(std.json.encode(parsed.sig))
+    s.push(std.json.encode(redact_abs(parsed.sig, cwd)))
     s.push(",\"docs\":")
-    s.push(std.json.encode(bound_text(parsed.doc, 8_192)))
+    s.push(std.json.encode(bound_text(redact_abs(parsed.doc, cwd), 8_192)))
     s.push(",\"toolchain\":")
     s.push(std.json.encode(version))
     s.push(",\"elapsed_ms\":")
@@ -218,13 +219,13 @@ priv fn blood_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Rejected } 
         require(!p.contains(".."), "invalid request")?
         return p
     }
-    if std.sys.Fs.exists("/home/ubuntu/.blood/bin/blood") catch { _ => false } { return "/home/ubuntu/.blood/bin/blood" }
-    if std.sys.Fs.exists("/usr/local/bin/blood") catch { _ => false } { return "/usr/local/bin/blood" }
     let home = std.sys.Env.var_non_empty("HOME") ?? ""
     if home.len() > 0 {
         let p = join_path(join_path(home, ".blood"), "bin/blood")
         if std.sys.Fs.exists(p) catch { _ => false } { return p }
     }
+    if std.sys.Fs.exists("/usr/local/bin/blood") catch { _ => false } { return "/usr/local/bin/blood" }
+    if std.sys.Fs.exists("/home/ubuntu/.blood/bin/blood") catch { _ => false } { return "/home/ubuntu/.blood/bin/blood" }
     fail reject_code("tool_failure", "blood 0.0.25 is not installed")
 }
 
@@ -281,12 +282,33 @@ priv fn write_nested(root: str, rel: str, data: str) needs { std.sys.Fs, Native 
     }
 }
 
-priv fn diagnostic_json(raw: str, work: str) -> str {
+priv fn show_workspace(store: Store) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    if workspace_root_ok(store.home) { return store.home.clone() }
+    let root = join_path(store.root, "compiler-show")
+    let _ = Native.mkdir_0700(std.bytes.of_str(root))
+    let pkg = join_path(root, "package.blood")
+    if !(std.sys.Fs.exists(pkg) catch { _ => false }) {
+        write_private_text(pkg, "Package {\n    name: \"blood_mcp_show\"\n    version: \"0.0.0\"\n    entry: \"blood_mcp_show.main\"\n    src: \".\"\n}\n")?
+    }
+    root
+}
+
+priv fn workspace_root_ok(home: str) -> bool needs { std.sys.Fs } {
+    if home.len() == 0 { return false }
+    if std.sys.Fs.exists(join_path(home, "package.blood")) catch { _ => false } { return true }
+    std.sys.Fs.exists(join_path(home, "workspace.blood")) catch { _ => false }
+}
+
+priv fn diagnostic_json(raw: str, work: str, principal: Principal) -> str {
     let redacted = redact_paths(raw, work)
+    let file = strip_dot_slash(diag_file(redacted))
+    if file.len() > 0 && !path_allowed(principal, file, false) {
+        return "{\"severity\":\"error\",\"code\":\"check\",\"file\":\"\",\"line\":0,\"column\":0,\"excerpt\":\"diagnostic omitted\"}"
+    }
     let s = "{\"severity\":\"error\",\"code\":"
     s.push(std.json.encode(diag_code(redacted)))
     s.push(",\"file\":")
-    s.push(std.json.encode(diag_file(redacted)))
+    s.push(std.json.encode(strip_dot_slash(diag_file(redacted))))
     s.push(",\"line\":")
     std.text.push_u64(mut s, diag_line(redacted))
     s.push(",\"column\":")
@@ -341,8 +363,21 @@ priv fn diag_col(raw: str) -> u64 {
 }
 
 priv fn redact_paths(raw: str, work: str) -> str {
-    let out = raw.replace(work, ".")
-    out.replace("/home/", "[redacted]/")
+    redact_abs(raw.replace(work, "."), work)
+}
+
+priv fn redact_abs(raw: str, work: str) -> str {
+    let a = raw.replace(work, ".")
+    let b = a.replace("/home/", "[redacted]/")
+    let c = b.replace("/tmp/", "[redacted]/")
+    let d = c.replace("/agent/", "[redacted]/")
+    let e = d.replace("/Users/", "[redacted]/")
+    e.replace("/var/", "[redacted]/")
+}
+
+priv fn strip_dot_slash(path: str) -> str {
+    if path.starts_with("./") { return path[2..path.len()].clone() }
+    path.clone()
 }
 
 priv fn symbol_ok(symbol: str) -> bool {

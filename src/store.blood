@@ -102,6 +102,7 @@ pub fn open_store(state: str, home: str, init: bool) -> Store needs { std.sys.Fs
         validate_project_files(project, snap)?
     }
     let key = load_or_create_hmac(state, init)?
+    if init { audit_ensure(state)? }
     Store { root: state.clone(), repo, home: home.clone(), main, hmac_key: key, project }
 }
 

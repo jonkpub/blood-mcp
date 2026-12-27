@@ -127,7 +127,7 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
             s.push("}")
             return s
         }
-        let files = cached_snapshot(mut rt, rev)?
+        let files = visible_files(cached_snapshot(mut rt, rev)?, rt.principal, false)
         return list_json(rt.store, rev, files, a.prefix, a.offset, a.limit)?
     }
     if name == "workspace_history" {
@@ -184,26 +184,27 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
         let a = std.json.decode<SearchArgs>(raw) catch { _ => fail reject("invalid request") }
         require(a.query.len() > 0 && a.query.len() <= 100 && !a.query.contains("\n"), "invalid request")?
         let rev = resolve_revision(rt.store, label, a.revision)?
-        let files = cached_snapshot(mut rt, rev)?
+        let files = visible_files(cached_snapshot(mut rt, rev)?, rt.principal, false)
         return search_json(files, a)?
     }
     if name == "workspace_apply" || name == "workspace_preview" {
         let a = std.json.decode<ApplyArgs>(raw) catch { _ => fail reject("invalid request") }
         let dry = name == "workspace_preview" || a.dry_run
         if !dry { require(has_scope(rt.principal.scopes, "blood.write"), "permission denied")? }
-        return apply_changes(rt.store, label, a.revision, a.changes, dry, a.idempotency_key)?
+        return apply_changes(rt.store, rt.principal, label, a.revision, a.changes, dry, a.idempotency_key)?
     }
     if name == "workspace_diff" {
         let a = std.json.decode<DiffArgs>(raw) catch { _ => fail reject("invalid request") }
-        return diff_revisions(rt.store, label, a.from, a.to, a.hunks, a.offset, a.limit)?
+        return diff_revisions(rt.store, rt.principal, label, a.from, a.to, a.hunks, a.offset, a.limit)?
     }
     if name == "workspace_revert" {
         let a = std.json.decode<RevertArgs>(raw) catch { _ => fail reject("invalid request") }
-        if a.paths.len() > 0 { return undo_paths(rt.store, label, a.revision, a.target, a.paths, a.confirm)? }
-        return revert_to(rt.store, label, a.revision, a.target)?
+        if a.paths.len() > 0 { return undo_paths(rt.store, rt.principal, label, a.revision, a.target, a.paths, a.confirm)? }
+        return revert_to(rt.store, rt.principal, label, a.revision, a.target)?
     }
     if name == "workspace_symbols" || name == "workspace_diagnostics" {
         let a = std.json.decode<PathRev>(raw) catch { _ => fail reject("invalid request") }
+        require(path_allowed(rt.principal, a.path, false), "permission denied")?
         let rev = resolve_revision(rt.store, label, a.revision)?
         let files = cached_snapshot(mut rt, rev)?
         let text = file_map_get(files, a.path) ?? fail reject("invalid request")
@@ -212,9 +213,9 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
     }
     if name == "workspace_callers" {
         let a = std.json.decode<CallerArgs>(raw) catch { _ => fail reject("invalid request") }
+        require(path_allowed(rt.principal, a.path, false), "permission denied")?
         let rev = resolve_revision(rt.store, label, a.revision)?
-        let files = cached_snapshot(mut rt, rev)?
-        let _ = a.path
+        let files = visible_files(cached_snapshot(mut rt, rev)?, rt.principal, false)
         return parser_callers(a.name, files)
     }
     if name == "agent_status" {
@@ -252,7 +253,7 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
     }
     if name == "blood_show" {
         let a = std.json.decode<ShowArgs>(raw) catch { _ => fail reject("invalid request") }
-        return blood_show(a.symbol)?
+        return blood_show(rt.store, a.symbol)?
     }
     if name == "blood_guide" {
         let a = std.json.decode<GuideArgsTopic>(raw) catch { _ => fail reject("invalid request") }
@@ -391,7 +392,7 @@ priv fn review_query(mut rt: Runtime, args: ReviewQueryArgs) -> str needs { std.
     let rev = resolve_revision(rt.store, rt.principal.identity.label, args.revision)?
     let files = cached_snapshot(mut rt, rev)?
     let items = Vec.new<ps.Value>()
-    for f in files {
+    for f in visible_files(files, rt.principal, false) {
         if !path_allowed(rt.principal, f.path, false) { continue }
         items.push(ps.Value.Object {
             keys: ["path", "text"],
@@ -525,11 +526,32 @@ pub fn cached_snapshot(mut rt: Runtime, rev: str) -> Vec<FileRec> needs { std.sy
 pub fn path_allowed(principal: Principal, path: str, edit: bool) -> bool {
     if !(path_ok(path, edit) || tree_path_ok(path)) { return false }
     let prefixes = if edit { principal.write_prefixes.clone() } else { principal.read_prefixes.clone() }
+    prefix_allows(prefixes, path)
+}
+
+pub fn prefix_allows(prefixes: Vec<str>, path: str) -> bool {
     if prefixes.len() == 0 { return true }
     for p in prefixes {
-        if path.starts_with(p) { return true }
+        if prefix_match(path, p) { return true }
     }
     false
+}
+
+priv fn prefix_match(path: str, prefix: str) -> bool {
+    if prefix.len() == 0 { return false }
+    if path == prefix { return true }
+    if prefix.ends_with("/") { return path.starts_with(prefix) }
+    if !path.starts_with(prefix) { return false }
+    if path.len() == prefix.len() { return true }
+    path[prefix.len()..prefix.len() + 1] == "/"
+}
+
+pub fn visible_files(files: Vec<FileRec>, principal: Principal, edit: bool) -> Vec<FileRec> {
+    let out = Vec.new<FileRec>()
+    for f in files {
+        if path_allowed(principal, f.path, edit) { out.push(f.clone()) }
+    }
+    out
 }
 
 pub fn recover_proposals(root: str) needs { std.sys.Fs, Native } fails { Rejected } {

@@ -11,7 +11,7 @@ pub fn migrate_state(state: str, home: str, dry_run: bool) -> str needs { std.sy
     let before = fingerprint_state(state)?
     let version = read_schema_version(state)
     let store = open_store(state, home, false)?
-    let old_audit = audit_verify(store, join_path(state, "audit.jsonl")) catch { _ => "{\"ok\":true,\"records\":0}" }
+    let old_audit = audit_verify(store, join_path(state, "audit.jsonl"))?
     let guidance = guidance_disposition(state)?
     if version >= SCHEMA_VERSION {
         let s = "{\"status\":\"noop\",\"schema\":"
@@ -39,7 +39,7 @@ pub fn migrate_state(state: str, home: str, dry_run: bool) -> str needs { std.sy
     let backup_fp = fingerprint_state(join_path(state, "backup")) catch { _ => before.clone() }
     migrate_apply(state, store)?
     let after_store = open_store(state, home, false)?
-    let new_audit = audit_verify(after_store, join_path(state, "audit.jsonl")) catch { _ => "{\"ok\":true,\"records\":0}" }
+    let new_audit = audit_verify(after_store, join_path(state, "audit.jsonl"))?
     let after = fingerprint_state(state)?
     let s = "{\"status\":\"migrated\",\"from\":1,\"to\":2,\"before\":"
     s.push(std.json.encode(before))
@@ -99,7 +99,7 @@ pub fn rollback_state(state: str, home: str) -> str needs { std.sys.Fs, std.sys.
 
 priv fn finish_rollback(state: str, home: str, before: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
     let store = open_store(state, home, false)?
-    let audit = audit_verify(store, join_path(state, "audit.jsonl")) catch { _ => "{\"ok\":true,\"records\":0}" }
+    let audit = audit_verify(store, join_path(state, "audit.jsonl"))?
     let after = fingerprint_state(state)?
     let s = "{\"status\":\"rolled_back\",\"backup\":"
     s.push(std.json.encode(before))
@@ -114,10 +114,11 @@ priv fn finish_rollback(state: str, home: str, before: str) -> str needs { std.s
 pub fn export_state(state: str, home: str, dest: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
     require(!store_exists(dest), "export destination must be empty")?
     let store = open_store(state, home, false)?
+    let _ = audit_verify(store, join_path(state, "audit.jsonl"))?
     let made = Native.mkdir_0700(std.bytes.of_str(dest))
     require(made == 0 || made == 1, "cannot create export")?
     copy_tree(store.repo, join_path(dest, "review.git"), 0)?
-    for name in ["agents.sqlite", "audit.jsonl", "schema.json", "project.json", "legacy-history.txt"] {
+    for name in ["agents.sqlite", "audit.jsonl", "audit.head", "schema.json", "project.json", "legacy-history.txt"] {
         let src = join_path(state, name)
         let _ = std.sys.Fs.lstat(src) catch { _ => continue }
         std.sys.Fs.copy_file(src, join_path(dest, name)) ?? 0
@@ -136,7 +137,7 @@ pub fn export_state(state: str, home: str, dest: str) -> str needs { std.sys.Fs,
     body
 }
 
-pub fn import_state(src: str, dest: str, home: str, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+pub fn import_state(src: str, dest: str, home: str, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
     require(Native.private_dir(std.bytes.of_str(src)) == 0, "import source unavailable")?
     require(!store_exists(dest), "refusing to reinitialize an existing store")?
     let report = read_private(join_path(src, "export.json"), 4096)?
@@ -149,25 +150,49 @@ pub fn import_state(src: str, dest: str, home: str, dry_run: bool) -> str needs 
     let made = Native.mkdir_0700(std.bytes.of_str(dest))
     require(made == 0 || made == 1, "cannot create state")?
     copy_tree(join_path(src, "review.git"), join_path(dest, "review.git"), 0)?
-    for name in ["agents.sqlite", "audit.jsonl", "schema.json", "project.json", "legacy-history.txt"] {
+    for name in ["agents.sqlite", "schema.json", "project.json", "legacy-history.txt"] {
         let from = join_path(src, name)
         let _ = std.sys.Fs.lstat(from) catch { _ => continue }
         std.sys.Fs.copy_file(from, join_path(dest, name)) ?? 0
     }
-    // Fresh owner-managed audit key; do not fabricate continuity with a copied HMAC.
+    // Preserve the previous chain as archive evidence only. Never copy old-key HMAC rows
+    // into the live log, and never claim continuity under the fresh owner key.
+    let archived = join_path(src, "audit.jsonl")
+    let archive_bytes = std.sys.Fs.read_regular_bounded_nofollow(archived, 8_388_608) catch { _ => std.bytes.Bytes.new() }
+    if archive_bytes.len() > 0 {
+        std.sys.Fs.copy_file(archived, join_path(dest, "audit.archive.jsonl")) ?? 0
+        let _ = Native.chmod(std.bytes.of_str(join_path(dest, "audit.archive.jsonl")), 0o600)
+    }
+    let archive_sha = sha256_hex(archive_bytes.view_of())?
+    let archived_records = count_audit_lines(archive_bytes)
     let _ = load_or_create_hmac(dest, true)?
+    audit_ensure(dest)?
     let store = open_store(dest, home, false)?
+    let audit = audit_open(dest)
+    audit_write(mut audit, store, audit_archive_provenance(archive_sha, archived_records))
+    let verified = audit_verify(store, join_path(dest, "audit.jsonl"))?
     let s = "{\"status\":\"imported\",\"main\":"
     s.push(std.json.encode(store.main))
     s.push(",\"project\":")
     s.push(std.json.encode(store.project.id))
-    s.push(",\"new_audit_key\":true}")
+    s.push(",\"new_audit_key\":true,\"audit_continuity\":false,\"archive\":\"audit.archive.jsonl\",\"audit\":")
+    s.push(verified)
+    s.push("}")
     s
+}
+
+priv fn count_audit_lines(data: std.bytes.Bytes) -> u64 {
+    let text = data.to_str() ?? ""
+    let n: u64 = 0
+    for line in text.lines() {
+        if line.len() > 0 { n += 1 }
+    }
+    n
 }
 
 pub fn fingerprint_state(state: str) -> str needs { std.sys.Fs, Native, std.sys.Process } fails { Rejected } {
     let acc = ""
-    for name in ["audit.jsonl", "agents.sqlite", "audit.hmac", "schema.json", "project.json"] {
+    for name in ["audit.jsonl", "audit.head", "agents.sqlite", "audit.hmac", "schema.json", "project.json"] {
         let path = join_path(state, name)
         let data = std.sys.Fs.read_regular_bounded_nofollow(path, 8_388_608) catch { _ => std.bytes.Bytes.new() }
         acc.push(name)
@@ -200,7 +225,7 @@ priv fn guidance_disposition(state: str) -> str needs { Native } fails { Rejecte
 
 pub fn cutover_health(state: str, home: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
     let store = open_store(state, home, false)?
-    let audit = audit_verify(store, join_path(state, "audit.jsonl")) catch { _ => "{\"ok\":true,\"records\":0}" }
+    let audit = audit_verify(store, join_path(state, "audit.jsonl"))?
     let s = "{\"ok\":true,\"schema\":"
     std.text.push_u64(mut s, read_schema_version(state))
     s.push(",\"project\":")

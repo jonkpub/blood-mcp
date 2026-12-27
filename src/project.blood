@@ -223,6 +223,7 @@ pub fn register_project(state: str, manifest_path: str) -> Store needs { std.sys
     write_private_bytes(project_path(state), raw)?
     write_schema(state, SCHEMA_VERSION, "registered")?
     let key = load_or_create_hmac(state, true)?
+    audit_ensure(state)?
     let project = load_project(state)?
     Store { root: state.clone(), repo, home: "", main: oid, hmac_key: key, project }
 }

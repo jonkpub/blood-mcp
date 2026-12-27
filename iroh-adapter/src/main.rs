@@ -76,6 +76,14 @@ fn valid_message(m: &Value) -> bool {
     ].contains(&method)
 }
 fn refused(code: u16) -> Reply { Reply { status: code, message: None } }
+fn is_mutating_call(message: &Value) -> bool {
+    if message.get("method").and_then(Value::as_str) != Some("tools/call") { return false }
+    match message.pointer("/params/name").and_then(Value::as_str) {
+        Some("workspace_apply" | "workspace_revert" | "propose" | "workspace_branch" | "agent_guidance_submit" | "blood_test" | "blood_build" | "blood_wasm") => true,
+        Some("task_status") => message.pointer("/params/arguments/cancel").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
 fn sha256_hex(data: &[u8]) -> String { hex::encode(Sha256::digest(data)) }
 fn urlencoding(s: &str) -> String {
     let mut out = String::new();
@@ -343,8 +351,7 @@ async fn stdio(args: &[String]) -> Result<()> {
         let mut out = dispatch(&conn, &token, &protocol, message.clone()).await;
         if out.is_err() {
             // Reconnect once for reads/handshake only. Never automatically replay writes.
-            let write = message.pointer("/params/name").and_then(Value::as_str) == Some("workspace_apply");
-            if !write {
+            if !is_mutating_call(&message) {
                 if let Ok(fresh) = connect_peer(&ep, addr.clone(), ALPN).await {
                     conn = fresh;
                     out = dispatch(&conn, &token, &protocol, message).await;
@@ -477,5 +484,18 @@ mod tests {
         assert!(valid_protocol("2026-07-28"));
         assert!(!valid_protocol("unknown"));
         assert!(!valid_token("x\r\ny"));
+    }
+    #[test]
+    fn mutating_tools_are_never_replayed() {
+        for name in ["workspace_apply", "workspace_revert", "propose", "workspace_branch", "agent_guidance_submit", "blood_test", "blood_build", "blood_wasm"] {
+            let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": name, "arguments": {}}});
+            assert!(is_mutating_call(&msg), "{name}");
+        }
+        let cancel = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_status","arguments":{"job":"00","cancel":true}}});
+        assert!(is_mutating_call(&cancel));
+        let read = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}});
+        assert!(!is_mutating_call(&read));
+        let preview = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_preview","arguments":{}}});
+        assert!(!is_mutating_call(&preview));
     }
 }

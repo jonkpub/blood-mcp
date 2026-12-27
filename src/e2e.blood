@@ -14,6 +14,7 @@ pub fn run_e2e(root: str, bin: str, iroh: str) -> u8 needs { std.sys.Stdio, std.
     }
     if broker_check(state, iroh) != 0 { return 1 }
     if exercise_issue2(state, root, bin, token) != 0 { return 1 }
+    if exercise_nogo_gates(state, root, bin) != 0 { return 1 }
     let audit = audit_verify_state(state, root) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     std.sys.Stdio.write_out(audit) ?? ()
     std.sys.Stdio.write_out("\nPASS e2e\n") ?? ()
@@ -546,6 +547,187 @@ priv fn json_field(text: str, key: str) -> str {
     let rest = text[start..text.len()]
     let end = rest.find("\"") catch { _ => rest.len() }
     rest[0..end].clone()
+}
+
+priv fn exercise_nogo_gates(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native, std.sys.Env, std.os.Libc } {
+    if exercise_show_any_cwd(state, root, bin) != 0 { return 1 }
+    if exercise_path_prefixes(root, bin) != 0 { return 1 }
+    if exercise_audit_health_portability(root, bin) != 0 { return 1 }
+    std.sys.Stdio.write_out("PASS nogo prefixes audit health show portability\n") ?? ()
+    0
+}
+
+priv fn exercise_show_any_cwd(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.os.Libc } {
+    let child = spawn_stdio_cwd(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root, "/tmp") catch { _ => return fail_msg("show cwd spawn") }
+    let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("show cwd init") } }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("show cwd ready") } }
+    let shown = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_show\",\"arguments\":{\"symbol\":\"std.bytes.Bytes\"}}}") catch { _ => { child.abort(); return fail_msg("show cwd rpc") } }
+    if !shown.contains("\"result\"") || shown.contains("\"isError\":true") { child.abort(); return fail_msg("blood_show cwd") }
+    if shown.contains("/tmp/") || shown.contains("/home/") || shown.contains("/agent/") || shown.contains(state) { child.abort(); return fail_msg("blood_show path leak") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => return fail_msg("show cwd close") }
+    0
+}
+
+priv fn spawn_stdio_cwd(bin: str, args: Vec<str>, home: str, cwd: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env = "BLOOD_MCP_HOME="
+    env.push(home)
+    cmd.env = .Some([env])
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn exercise_path_prefixes(root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native, std.os.Libc, std.sys.Env } {
+    let state = std.os.temp_dir(std.sys.temp_dir(), "blood-scope") catch { _ => return fail_msg("scope temp") }
+    let _ = Native.chmod(std.bytes.of_str(state), 0o700)
+    if run_ok(bin, ["init", state.clone()], root, "") != 0 { return fail_msg("scope init") }
+    let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("scope stdio") }
+    let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("scope init rpc") } }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("scope ready") } }
+    let listed = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_history\",\"arguments\":{}}}") catch { _ => { child.abort(); return fail_msg("scope history") } }
+    let rev = json_field(listed, "latest")
+    let apply = "{\"revision\":\""
+    apply.push(rev)
+    apply.push("\",\"changes\":[{\"action\":\"create\",\"path\":\"research/allowed/test.txt\",\"text\":\"allowed fixture.\"},{\"action\":\"create\",\"path\":\"research/excluded/test.txt\",\"text\":\"synthetic-excluded-marker.\"}]}")
+    if !call_ok(mut child, "workspace_apply", apply) { child.abort(); return fail_msg("scope seed") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => return fail_msg("scope close") }
+    if Native.rsa_keygen(std.bytes.of_str(join_path(state, "issuer.key")), std.bytes.of_str(join_path(state, "public.pem"))) != 0 { return fail_msg("scope keygen") }
+    write_private(join_path(state, "oauth.json"), "{\"issuer\":\"https://issuer.example.invalid/\",\"resource\":\"https://project.example.invalid/mcp\",\"clients\":[{\"label\":\"ClientA\",\"subject\":\"synthetic\",\"client_id\":\"scope-fixture\",\"scopes\":[\"blood.read\",\"blood.write\"],\"read_prefixes\":[\"research/allowed/\"],\"write_prefixes\":[\"research/allowed/\"]},{\"label\":\"ClientB\",\"subject\":\"synthetic-b\",\"client_id\":\"scope-fixture-b\",\"scopes\":[\"blood.read\"]}],\"keys\":[{\"kid\":\"k1\",\"pem\":\"public.pem\"}]}")
+    write_private(join_path(state, "revoked.txt"), "")
+    let token = mint(state, "scope-fixture", "synthetic", "blood.read blood.write", "scope-jti", 300, "https://project.example.invalid/mcp") catch { _ => return fail_msg("scope token") }
+    let port: u16 = 18751
+    let server = spawn_http(bin, state, root, port, "") catch { _ => return fail_msg("scope http") }
+    if !wait_port(port) { server.abort(); return fail_msg("scope http start") }
+    let init = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}")
+    if !init.contains("mcp-session-id") { server.abort(); return fail_msg("scope session") }
+    let sid = header_value(init, "mcp-session-id")
+    let _ = http_post_session(port, token, sid.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let listed_http = http_tool_session(port, token, sid.clone(), "workspace_list", "{}")
+    if listed_http.contains("research/excluded/test.txt") { server.abort(); return fail_msg("list prefix") }
+    if !listed_http.contains("research/allowed/test.txt") { server.abort(); return fail_msg("list allowed") }
+    let searched = http_tool_session(port, token, sid.clone(), "workspace_search", "{\"query\":\"synthetic-excluded-marker\"}")
+    if searched.contains("research/excluded/test.txt") || searched.contains("synthetic-excluded-marker") { server.abort(); return fail_msg("search prefix") }
+    let resources = http_post_session(port, token, sid.clone(), "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\",\"params\":{}}")
+    if resources.contains("research/excluded/test.txt") { server.abort(); return fail_msg("resources list prefix") }
+    let denied_res = http_post_session(port, token, sid.clone(), "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood://workspace/research/excluded/test.txt\"}}")
+    if denied_res.contains("synthetic-excluded-marker") { server.abort(); return fail_msg("resources read prefix") }
+    let denied_read = http_tool_session(port, token, sid.clone(), "workspace_read", "{\"path\":\"research/excluded/test.txt\"}")
+    if denied_read.contains("synthetic-excluded-marker") { server.abort(); return fail_msg("read prefix") }
+    let tip = json_field(listed_http, "revision")
+    let bad_write = "{\"revision\":\""
+    bad_write.push(tip)
+    bad_write.push("\",\"changes\":[{\"action\":\"create\",\"path\":\"research/excluded/no.txt\",\"text\":\"synthetic only\"}]}")
+    let wrote = http_tool_session(port, token, sid.clone(), "workspace_apply", bad_write)
+    if wrote.contains("research/excluded/no.txt") && !wrote.contains("isError") && !wrote.contains("permission denied") { server.abort(); return fail_msg("write prefix") }
+    let diffed = http_tool_session(port, token, sid.clone(), "workspace_diff", "{\"from\":\"main\"}")
+    if diffed.contains("research/excluded/test.txt") { server.abort(); return fail_msg("diff prefix") }
+    server.abort()
+    0
+}
+
+priv fn header_value(raw: str, name: str) -> str {
+    let needle = name.clone()
+    needle.push(": ")
+    let at = raw.find(needle) catch { _ => return "" }
+    let rest = raw[at + needle.len()..raw.len()]
+    let end = rest.find("\r\n") catch { _ => rest.len() }
+    rest[0..end].clone()
+}
+
+priv fn http_post_session(port: u16, token: str, session: str, payload: str) -> str needs { std.sys.Net } {
+    let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return "" }
+    let req = "POST /mcp HTTP/1.1\r\nHost: project.example.invalid\r\nContent-Type: application/json\r\nContent-Length: "
+    std.text.push_u64(mut req, payload.len())
+    req.push("\r\nAuthorization: Bearer ")
+    req.push(token)
+    req.push("\r\nMcp-Session-Id: ")
+    req.push(session)
+    req.push("\r\n\r\n")
+    req.push(payload)
+    std.sys.Net.send(conn, std.bytes.of_str(req)) ?? ()
+    let body = read_http(conn)
+    std.sys.Net.close_quiet(move conn)
+    body
+}
+
+priv fn http_tool_session(port: u16, token: str, session: str, name: str, args: str) -> str needs { std.sys.Net } {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":"
+    payload.push(std.json.encode(name))
+    payload.push(",\"arguments\":")
+    payload.push(args)
+    payload.push("}}")
+    http_post_session(port, token, session, payload)
+}
+
+priv fn exercise_cross_process_audit(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let a = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("audit proc a") }
+    let b = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientB", "--allow-write"], root) catch { _ => { a.abort(); return fail_msg("audit proc b") } }
+    let _ = rpc(mut a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { a.abort(); b.abort(); return fail_msg("audit proc a init") } }
+    let _ = rpc(mut b, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { a.abort(); b.abort(); return fail_msg("audit proc b init") } }
+    notify(mut a, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { a.abort(); b.abort(); return fail_msg("audit proc a ready") } }
+    notify(mut b, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { a.abort(); b.abort(); return fail_msg("audit proc b ready") } }
+    if !call_ok(mut a, "workspace_list", "{}") { a.abort(); b.abort(); return fail_msg("audit proc a list") }
+    if !call_ok(mut b, "workspace_history", "{}") { a.abort(); b.abort(); return fail_msg("audit proc b history") }
+    a.close_stdin()
+    b.close_stdin()
+    let closed_a = a.close() catch { _ => { b.abort(); return fail_msg("audit proc a close") } }
+    let closed_b = b.close() catch { _ => return fail_msg("audit proc b close") }
+    let _ = closed_a
+    let _ = closed_b
+    if run_ok(bin, ["audit-verify", state.clone()], root, "") != 0 { return fail_msg("cross process audit") }
+    0
+}
+
+priv fn exercise_audit_health_portability(root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.os.Libc, std.sys.Env } {
+    let state = std.os.temp_dir(std.sys.temp_dir(), "blood-audit") catch { _ => return fail_msg("audit temp") }
+    let _ = Native.chmod(std.bytes.of_str(state), 0o700)
+    if run_ok(bin, ["init", state.clone()], root, "") != 0 { return fail_msg("audit init") }
+    let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("audit stdio") }
+    let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("audit rpc init") } }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("audit ready") } }
+    if !call_ok(mut child, "workspace_list", "{}") { child.abort(); return fail_msg("audit list") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => return fail_msg("audit close") }
+    if run_ok(bin, ["audit-verify", state.clone()], root, "") != 0 { return fail_msg("audit original") }
+    let log = join_path(state, "audit.jsonl")
+    let original = std.sys.Fs.read_regular_bounded_nofollow(log.clone(), 8_388_608) catch { _ => return fail_msg("audit read") }
+    let text = original.to_str() ?? ""
+    let lines = text.lines()
+    if lines.len() < 2 { return fail_msg("audit short") }
+    let truncated = ""
+    let i: u64 = 0
+    while i + 1 < lines.len() {
+        truncated.push(lines[i])
+        truncated.push("\n")
+        i += 1
+    }
+    write_private(log.clone(), truncated)
+    if run_ok(bin, ["audit-verify", state.clone()], root, "") == 0 { return fail_msg("audit truncation") }
+    if run_ok(bin, ["health", state.clone()], root, "") == 0 { return fail_msg("health truncation") }
+    std.sys.Fs.write_durable(log.clone(), original, .Stable) ?? ()
+    let raw = original.to_str() ?? ""
+    write_private(log.clone(), raw.replace("\"status\":\"intent\"", "\"status\":\"tamper\""))
+    if run_ok(bin, ["audit-verify", state.clone()], root, "") == 0 { return fail_msg("audit tamper") }
+    if run_ok(bin, ["health", state.clone()], root, "") == 0 { return fail_msg("health tamper") }
+    std.sys.Fs.write_durable(log.clone(), original, .Stable) ?? ()
+    if run_ok(bin, ["health", state.clone()], root, "") != 0 { return fail_msg("health restored") }
+    if exercise_cross_process_audit(state, root, bin) != 0 { return 1 }
+    if run_ok(bin, ["rollback", state.clone()], root, "") == 0 { return fail_msg("rollback missing backup") }
+    let export = std.os.temp_dir(std.sys.temp_dir(), "blood-export") catch { _ => return fail_msg("export temp") }
+    let imported = std.os.temp_dir(std.sys.temp_dir(), "blood-import") catch { _ => return fail_msg("import temp") }
+    std.sys.Fs.remove(export.clone()) ?? ()
+    std.sys.Fs.remove(imported.clone()) ?? ()
+    if run_ok(bin, ["export", state.clone(), export.clone()], root, "") != 0 { return fail_msg("export") }
+    if std.sys.Fs.exists(join_path(export, "audit.hmac")) catch { _ => false } { return fail_msg("export key") }
+    if run_ok(bin, ["import", export, imported.clone()], root, "") != 0 { return fail_msg("import") }
+    if run_ok(bin, ["audit-verify", imported.clone()], root, "") != 0 { return fail_msg("import audit") }
+    let health = capture_home(bin, ["health", imported.clone()], root) catch { _ => return fail_msg("import health") }
+    if !health.contains("\"ok\":true") { return fail_msg("import health body") }
+    if !(std.sys.Fs.exists(join_path(imported, "audit.archive.jsonl")) catch { _ => false }) { return fail_msg("import archive") }
+    0
 }
 
 priv fn exercise_issue2(state: str, root: str, bin: str, token: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native, std.sys.Env, std.os.Libc } {

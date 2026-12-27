@@ -43,7 +43,7 @@ pub fn blood_exec(mut rt: Runtime, kind: str, args: ExecArgs) -> str needs { std
     }
     let started = std.sys.Clock.now()
     let rev = resolve_revision(rt.store, rt.principal.identity.label, args.revision)?
-    let files = cached_snapshot(mut rt, rev)?
+    let files = visible_files(cached_snapshot(mut rt, rev)?, rt.principal, false)
     refuse_snapshot_links(files)?
     let work = materialize_snapshot(rt.store, rev, files)?
     let job = job_id(rt.store, rev, kind)?

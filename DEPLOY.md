@@ -28,11 +28,11 @@ The manifest must be reviewed (`"reviewed": true`), list every file hash, and po
 1. Leave the current service running.
 2. Export or back up owner state. Review the dry-run report: `./blood-mcp migrate-dry-run STATE`.
 3. Verify clients against a disposable synthetic fixture, not production data.
-4. Migrate transactionally: `./blood-mcp migrate STATE`. Confirm `./blood-mcp health STATE` and `./blood-mcp audit-verify STATE`.
+4. Migrate transactionally: `./blood-mcp migrate STATE`. Confirm `./blood-mcp health STATE` and `./blood-mcp audit-verify STATE`. Health and migrate fail closed if the audit log is missing, truncated, malformed, or fails HMAC verification. The expected audit head is stored separately in `audit.head`.
 5. Switch the proxy or socket only after health gates pass.
 6. Keep the previous store for rollback: `./blood-mcp rollback STATE`.
 
-Unresolved guidance stays pending or is marked stale. Migration does not auto-approve guidance and does not invent a new audit chain from a copied HMAC key. Portable export omits audit keys and OAuth secrets; import mints a fresh owner-managed audit key.
+Unresolved guidance stays pending or is marked stale. Migration does not auto-approve guidance and does not invent a new audit chain from a copied HMAC key. Portable export omits audit keys and OAuth secrets; import mints a fresh owner-managed audit key, archives the previous log as `audit.archive.jsonl`, and starts a new chain with a provenance genesis entry. HTTP clients with `read_prefixes` / `write_prefixes` are confined on list, search, read, resources, diff, preview, symbols, callers, diagnostics, compiler snapshots, and AGENTS inheritance.
 
 ## Credential rotation
 

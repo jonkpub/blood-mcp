@@ -1,0 +1,27 @@
+namespace blood_mcp
+
+test "empty prefixes leave paths unrestricted" {
+    assert prefix_allows([], "research/excluded/test.txt")
+    let local = local_principal("ClientA", true)
+    assert path_allowed(local, "research/excluded/test.txt", false)
+}
+
+test "read prefixes hide sibling directories" {
+    let prefixes: Vec<str> = ["research/allowed/"]
+    assert prefix_allows(prefixes, "research/allowed/test.txt")
+    assert !prefix_allows(prefixes, "research/excluded/test.txt")
+    assert !prefix_allows(prefixes, "research/allowed-evil/test.txt")
+    let scoped = Principal {
+        identity: Identity { kind: "oauth", subject: "s", client_id: "c", label: "ClientA" },
+        scopes: ["blood.read", "blood.write"],
+        role: "member",
+        exp: 0,
+        jti_hash: "",
+        read_prefixes: ["research/allowed/"],
+        write_prefixes: ["research/allowed/"],
+    }
+    assert path_allowed(scoped, "research/allowed/test.txt", false)
+    assert !path_allowed(scoped, "research/excluded/test.txt", false)
+    assert path_allowed(scoped, "research/allowed/test.txt", true)
+    assert !path_allowed(scoped, "research/excluded/no.txt", true)
+}
