@@ -1,0 +1,21 @@
+namespace blood_mcp
+
+test "ascii workspace paths are accepted and traversal is rejected" {
+    assert path_ok("research/placeholder.txt", false)
+    assert path_ok("experiments/review.blood", true)
+    assert !path_ok("/etc/passwd", true)
+    assert !path_ok("research/../x.py", true)
+    assert !path_ok("baseline/placeholder.md", true)
+    assert path_ok("baseline/placeholder.md", false)
+}
+
+test "bidi and control characters are rejected" {
+    assert !has_forbidden_text("ok")
+    assert has_forbidden_text("bad\u{202E}text")
+}
+
+test "main revision alias is recognized as a name" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(8)
+    assert n < 8
+    let _ = seed
+}

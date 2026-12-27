@@ -1,0 +1,106 @@
+namespace blood_mcp
+
+pub fn policy_allow(text: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    require(!has_forbidden_text(text), "invalid bounded text")?
+    let home = policy_home()
+    let src = std.sys.Fs.read_text_os(std.path.OsPath.from_str(join_path(home, "policy/sanitize.js"))) catch { _ => fail reject("policy unavailable") }
+    let script = src.replace("TEXT", std.json.encode(text)).replace("LIMIT", "1600")
+    run_policy(script)?
+}
+
+priv fn policy_home() -> str needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat("policy/sanitize.js") catch { _ => return "." }
+    return "."
+    "."
+}
+
+priv fn run_policy(code: str) -> bool needs { std.sys.Clock } fails { Rejected } {
+    provide { ps.NoHost, ps.InternalSecrets } {
+        let spec = ps.run_spec_default()
+        spec.limits.timeout_ms = .Some(500)
+        spec.limits.max_steps = .Some(200_000)
+        spec.limits.max_source_bytes = .Some(65_536)
+        let out = ps.run_pure(spec, ps.Script { name: "sanitize.js", code: code.clone() })
+        match out.result {
+            .Done(value) => policy_ok(value)?
+            .Failed(_) => fail reject("invalid bounded text")
+        }
+    }
+}
+
+priv fn policy_ok(value: ps.Value) -> bool fails { Rejected } {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "ok" {
+                    match values[i] {
+                        .Bool { value } => {
+                            require(value, "non-project or sensitive content rejected")?
+                            return true
+                        }
+                        _ => fail reject("invalid bounded text")
+                    }
+                }
+            }
+            fail reject("invalid bounded text")
+        }
+        _ => fail reject("invalid bounded text")
+    }
+}
+
+pub fn review_symbols(path: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    run_review("symbols", path, "", text)?
+}
+
+pub fn review_callers(name: str, path: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    run_review("callers", path, name, text)?
+}
+
+pub fn review_lint(path: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    run_review("lint", path, "", text)?
+}
+
+priv fn run_review(mode: str, path: str, name: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    let src = std.sys.Fs.read_text_os(std.path.OsPath.from_str("policy/review.js")) catch { _ => fail reject("policy unavailable") }
+    let code = src.replace("MODE", std.json.encode(mode)).replace("PATH", std.json.encode(path)).replace("NAME", std.json.encode(name)).replace("TEXT", std.json.encode(text))
+    provide { ps.NoHost, ps.InternalSecrets } {
+        let spec = ps.run_spec_default()
+        spec.limits.timeout_ms = .Some(800)
+        spec.limits.max_steps = .Some(400_000)
+        let out = ps.run_pure(spec, ps.Script { name: "review.js", code })
+        match out.result {
+            .Done(value) => value_json(value)?
+            .Failed(_) => fail reject("review unavailable")
+        }
+    }
+}
+
+priv fn value_json(value: ps.Value) -> str fails { Rejected } {
+    match value {
+        .Object { keys, values } => {
+            let s = "{"
+            for i in 0..keys.len() {
+                if i > 0 { s.push(",") }
+                s.push(std.json.encode(keys[i]))
+                s.push(":")
+                s.push(value_json(values[i].clone())?)
+            }
+            s.push("}")
+            s
+        }
+        .Array { items } => {
+            let s = "["
+            for i in 0..items.len() {
+                if i > 0 { s.push(",") }
+                s.push(value_json(items[i].clone())?)
+            }
+            s.push("]")
+            s
+        }
+        .Str { value, .. } => std.json.encode(value)
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => std.json.encode(value)
+        .Null => "null"
+        _ => "null"
+    }
+}

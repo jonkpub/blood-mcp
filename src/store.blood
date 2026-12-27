@@ -1,0 +1,367 @@
+namespace blood_mcp
+
+pub const SEED_PIN: str = "e4dd3eb43bd408635a628198eafbb481d6e77c8897bc67b41d44bb2ddc730883"
+pub const MAIN_REF: str = "refs/heads/main"
+
+@derive(Eq, Show)
+pub struct FileRec {
+    pub path: str
+    pub data: str
+}
+
+pub struct Store {
+    pub root: str
+    pub repo: str
+    pub home: str
+    pub main: str
+    pub hmac_key: Vec<u8>
+}
+
+pub fn client_ref(label: str) -> str {
+    let r = "refs/heads/review-"
+    r.push(ascii_label(label))
+    r
+}
+
+priv fn ascii_label(label: str) -> str {
+    let out = ""
+    for c in std.text.chars(label) {
+        if c >= 'A' && c <= 'Z' { out.push(char_from(c + 32)) }
+        else { out.push(char_from(c)) }
+    }
+    out
+}
+
+priv fn char_from(c: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c.to_u8())
+    b.to_str() ?? ""
+}
+
+pub fn open_store(state: str, home: str, init: bool) -> Store needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    if init {
+        let made = Native.mkdir_0700(std.bytes.of_str(state))
+        require(made == 0 || made == 1, "cannot create state")?
+        let _ = Native.chmod(std.bytes.of_str(state), 0o700)
+    }
+    require(Native.private_dir(std.bytes.of_str(state)) == 0, "state directory must be private")?
+    let repo = join_path(state, "review.git")
+    let seed_files = load_seed(home)?
+    if init {
+        git_init(repo)?
+        let oid = commit_files(repo, seed_files, .None, seed_message())?
+        git_ok(repo, ["update-ref", MAIN_REF, oid.clone(), "0000000000000000000000000000000000000000"])?
+        git_ok(repo, ["update-ref", client_ref("ClientA"), oid.clone(), "0000000000000000000000000000000000000000"])?
+        git_ok(repo, ["update-ref", client_ref("ClientB"), oid.clone(), "0000000000000000000000000000000000000000"])?
+        git_ok(repo, ["update-ref", "refs/heads/review", oid, "0000000000000000000000000000000000000000"])?
+    }
+    let repo_stat = std.sys.Fs.lstat(repo) catch { _ => fail reject("missing review repository") }
+    require(repo_stat.nlink >= 1, "missing review repository")?
+    reject_symlinks(repo)?
+    let main = trim_nl(git(repo, ["rev-parse", MAIN_REF], .None)?)
+    require(is_hex40(main), "invalid baseline")?
+    let snap = snapshot(repo, main)?
+    require(same_files(snap, seed_files), "baseline integrity failed")?
+    let key = load_or_create_hmac(state, init)?
+    Store { root: state.clone(), repo, home: home.clone(), main, hmac_key: key }
+}
+
+priv fn seed_message() -> str {
+    let m = "reviewed seed "
+    m.push(SEED_PIN)
+    m
+}
+
+priv fn git_init(repo: str) needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
+    let cmd = std.sys.command("/usr/bin/git")
+    std.sys.arg(mut cmd, "init")
+    std.sys.arg(mut cmd, "--bare")
+    std.sys.arg(mut cmd, "--template=")
+    std.sys.arg(mut cmd, "--initial-branch=main")
+    std.sys.arg(mut cmd, repo)
+    cmd.env = .Some(git_env())
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    let _ = std.sys.Process.run(cmd) catch { _ => fail reject("git init failed") }
+}
+
+priv fn load_or_create_hmac(state: str, init: bool) -> Vec<u8> needs { std.sys.Fs, Native } fails { Rejected } {
+    let path = join_path(state, "audit.hmac")
+    if init {
+        let buf = std.bytes.Bytes.zeroed(32)
+        let slice = buf.slice_mut(0, 32)
+        require(Native.rand_bytes(mut slice) == 0, "rng failed")?
+        std.sys.Fs.write_durable(path, slice, .Stable) catch { _ => fail reject("cannot write audit key") }
+        let _ = Native.chmod(std.bytes.of_str(path), 0o600)
+        return slice_to_vec(slice)
+    }
+    require(Native.private_file(std.bytes.of_str(path), 32) == 0, "invalid audit key")?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 32) catch { _ => fail reject("invalid audit key") }
+    require(data.len() == 32, "invalid audit key")?
+    bytes_vec(data)
+}
+
+priv fn slice_to_vec(s: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(s.len())
+    for b in s { v.push(b) }
+    v
+}
+
+priv fn bytes_vec(b: std.bytes.Bytes) -> Vec<u8> {
+    slice_to_vec(b.view_of())
+}
+
+pub fn load_seed(home: str) -> Vec<FileRec> needs { std.sys.Fs, Native } fails { Rejected } {
+    let manifest_path = join_path(home, "seed.sha256")
+    let manifest = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, 4096) catch { _ => fail reject("missing seed manifest") }
+    require(sha256_hex(manifest.view_of())? == SEED_PIN, "seed pin mismatch")?
+    let text = bytes_to_str(manifest)?
+    let files = Vec.new<FileRec>()
+    for line in text.lines() {
+        if line.len() == 0 { continue }
+        let parts = line.split("  ./")
+        require(parts.len() == 2, "bad seed manifest")?
+        let hash = parts[0].clone()
+        let rel = parts[1].clone()
+        require(path_ok(rel, false), "bad seed path")?
+        let path = join_path(join_path(home, "seed"), rel)
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE_BYTES) catch { _ => fail reject("missing seed file") }
+        require(sha256_hex(data.view_of())? == hash, "seed hash mismatch")?
+        files.push(FileRec { path: rel, data: bytes_to_str(data)? })
+    }
+    validate_files(files)?
+    files
+}
+
+pub fn validate_files(files: Vec<FileRec>) fails { Rejected } {
+    require(files.len() <= MAX_FILES, "size limit")?
+    let total = 0
+    let seen = Map.new<str, bool>()
+    for f in files {
+        require(path_ok(f.path, false), "protected or unknown root")?
+        require(f.data.len() <= MAX_FILE_BYTES, "size limit")?
+        require(!f.data.contains("\0"), "invalid request")?
+        total += f.data.len()
+        let lower = ascii_lower_path(f.path)
+        require(!seen.contains(lower), "path collision")?
+        seen.insert(lower, true)
+        // directory vs file collisions
+        let parts = f.path.split("/")
+        let prefix = ""
+        for i in 0..parts.len() {
+            if i > 0 { prefix.push("/") }
+            prefix.push(parts[i])
+            let key = ascii_lower_path(prefix)
+            if i + 1 < parts.len() {
+                if seen.lookup(key) is .Some(is_file) {
+                    require(!is_file, "path collision")?
+                }
+            }
+        }
+    }
+    require(total <= MAX_SNAPSHOT_BYTES, "size limit")?
+}
+
+priv fn ascii_lower_path(s: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) {
+        if c >= 'A' && c <= 'Z' { out.push(char_from(c + 32)) }
+        else { out.push(char_from(c)) }
+    }
+    out
+}
+
+pub fn history(store: Store, label: str) -> Vec<str> needs { std.sys.Process } fails { Rejected } {
+    let ids_text = git(store.repo, ["rev-list", "--first-parent", client_ref(label)], .None)?
+    let ids = Vec.new<str>()
+    for line in ids_text.lines() {
+        if line.len() == 0 { continue }
+        require(is_hex40(line), "invalid history")?
+        ids.push(line.clone())
+    }
+    require(ids.len() > 0, "invalid history")?
+    require(ids[ids.len() - 1] == store.main, "invalid history")?
+    require(ids.len() <= MAX_HISTORY + 1, "history limit")?
+    ids
+}
+
+pub fn snapshot(repo: str, oid: str) -> Vec<FileRec> needs { std.sys.Process, Native } fails { Rejected } {
+    require(is_hex40(oid), "unknown revision")?
+    let listing = git(repo, ["ls-tree", "-rz", oid.clone()], .None)?
+    let files = Vec.new<FileRec>()
+    if listing.len() == 0 { return files }
+    // ls-tree -z records: "<mode> blob <hash>\t<path>\0"
+    let raw = listing
+    let records = split_nul(raw)
+    let names = Vec.new<str>()
+    let hashes = Vec.new<str>()
+    for rec in records {
+        if rec.len() == 0 { continue }
+        let tab = rec.find("\t") catch { _ => fail reject("invalid tree") }
+        let desc = rec[0..tab].clone()
+        let path = rec[tab + 1..rec.len()]
+        let bits = desc.split(" ")
+        require(bits.len() == 3, "invalid tree")?
+        require(bits[0] == "100644" && bits[1] == "blob", "invalid tree")?
+        names.push(path.clone())
+        hashes.push(bits[2].clone())
+    }
+    if names.len() == 0 { return files }
+    let batch = ""
+    for h in hashes {
+        batch.push(h)
+        batch.push("\n")
+    }
+    let blob = git(repo, ["cat-file", "--batch"], .Some(batch))?
+    parse_batch(blob, names)?
+}
+
+priv fn parse_batch(blob: str, names: Vec<str>) -> Vec<FileRec> fails { Rejected } {
+    let files = Vec.new<FileRec>()
+    let pos = 0
+    for name in names {
+        let nl = find_from(blob, "\n", pos) catch { _ => fail reject("invalid object") }
+        let header = blob[pos..nl].clone()
+        let parts = header.split(" ")
+        require(parts.len() == 3 && parts[1] == "blob", "invalid object")?
+        let size = std.num.parse_u64(parts[2]) catch { _ => fail reject("invalid object") }
+        pos = nl + 1
+        require(pos + size <= blob.len(), "invalid object")?
+        let data = blob[pos..pos + size].clone()
+        pos += size
+        require(pos < blob.len() && blob.byte(pos) == '\n', "invalid object")?
+        pos += 1
+        files.push(FileRec { path: name.clone(), data })
+    }
+    validate_files(files)?
+    files
+}
+
+priv fn find_from(s: str, needle: str, from: u64) -> u64 fails { NotFound } {
+    s.find_from(needle, from)?
+}
+
+priv fn split_nul(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start = 0
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) == 0 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() { out.push(s[start..s.len()].clone()) }
+    out
+}
+
+pub fn commit_files(repo: str, files: Vec<FileRec>, parent: Option<str>, message: str) -> str needs { std.sys.Process } fails { Rejected } {
+    // Build a nested tree using git hash-object and mktree.
+    let hashed = Map.new<str, str>()
+    for f in files {
+        if hashed.lookup(f.data) is .None {
+            let oid = trim_nl(git(repo, ["hash-object", "-w", "--stdin"], .Some(f.data.clone()))?)
+            hashed.insert(f.data.clone(), oid)
+        }
+    }
+    let tree = make_tree(repo, files, hashed, "")?
+    if parent is .Some(p) {
+        trim_nl(git(repo, ["commit-tree", tree, "-p", p.clone()], .Some(message.clone()))?)
+    } else {
+        trim_nl(git(repo, ["commit-tree", tree], .Some(message.clone()))?)
+    }
+}
+
+priv fn make_tree(repo: str, files: Vec<FileRec>, hashed: Map<str, str>, prefix: str) -> str needs { std.sys.Process } fails { Rejected } {
+    let dirs = Map.new<str, bool>()
+    let blobs = Map.new<str, str>()
+    for f in files {
+        if prefix.len() > 0 && !f.path.starts_with(prefix) { continue }
+        let rest = if prefix.len() == 0 { f.path.clone() } else { f.path[prefix.len()..f.path.len()].clone() }
+        if rest.len() == 0 { continue }
+        if rest.contains("/") {
+            let slash = rest.find("/") catch { _ => 0 }
+            dirs.insert(rest[0..slash].clone(), true)
+        } else {
+            let oid = hashed.get(f.data) catch { _ => fail reject("missing blob") }
+            blobs.insert(rest, oid)
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    for name in dirs.keys_view() {
+        let child_prefix = prefix.clone()
+        child_prefix.push(name)
+        child_prefix.push("/")
+        let child = make_tree(repo, files, hashed, child_prefix)?
+        buf.push_str("040000 tree ")
+        buf.push_str(child)
+        buf.push_byte('\t')
+        buf.push_str(name)
+        buf.push_byte(0)
+    }
+    for name in blobs.keys_view() {
+        let oid = blobs.get(name) catch { _ => fail reject("missing blob") }
+        buf.push_str("100644 blob ")
+        buf.push_str(oid)
+        buf.push_byte('\t')
+        buf.push_str(name)
+        buf.push_byte(0)
+    }
+    let body = buf.to_str() catch { _ => fail reject("invalid tree") }
+    trim_nl(git(repo, ["mktree", "-z"], .Some(body))?)
+}
+
+pub fn trim_nl(s: str) -> str {
+    if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+pub fn same_files(a: Vec<FileRec>, b: Vec<FileRec>) -> bool {
+    if a.len() != b.len() { return false }
+    for f in a {
+        let found = false
+        for g in b {
+            if f.path == g.path && f.data == g.data { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn file_map_get(files: Vec<FileRec>, path: str) -> Option<str> {
+    for f in files {
+        if f.path == path { return .Some(f.data.clone()) }
+    }
+    .None
+}
+
+priv fn reject_symlinks(repo: str) needs { std.sys.Fs } fails { Rejected } {
+    walk_no_symlink(repo, 0)?
+}
+
+priv fn walk_no_symlink(path: str, depth: u64) needs { std.sys.Fs } fails { Rejected } {
+    require(depth <= 32, "repository too deep")?
+    let entries = std.sys.Fs.list(path) catch { _ => fail reject("invalid repository") }
+    for e in entries {
+        let child = join_path(path, e.name)
+        let st = std.sys.Fs.lstat(child) catch { _ => fail reject("invalid repository") }
+        // Directory listing follows names; lstat of a symlink has nlink, but we treat any
+        // unexpected kind as rejected by attempting to list only directories via a second lstat.
+        if e.kind is .Symlink { fail reject("invalid repository") }
+        if e.kind is .Dir {
+            walk_no_symlink(child, depth + 1)?
+        }
+        let _ = st
+    }
+}
+
+pub fn resolve_revision(store: Store, label: str, revision: str) -> str needs { std.sys.Process } fails { Rejected } {
+    let ids = history(store, label)?
+    if revision.len() == 0 { return ids[0].clone() }
+    if revision == "main" { return store.main.clone() }
+    for id in ids {
+        if id == revision { return id.clone() }
+    }
+    // Allow reading the immutable baseline and the other well-known shared review tip.
+    if revision == store.main { return revision.clone() }
+    fail reject("unknown revision")
+}

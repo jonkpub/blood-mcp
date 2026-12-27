@@ -1,0 +1,18 @@
+namespace blood_mcp
+
+@derive(Eq, Show)
+pub struct Rejected {
+    pub message: str
+}
+
+pub fn reject(message: str) -> Rejected {
+    Rejected { message: message.clone() }
+}
+
+pub fn require(ok: bool, message: str) fails { Rejected } {
+    if !ok { fail reject(message) }
+}
+
+pub fn require_ok(ok: bool) fails { Rejected } {
+    require(ok, "invalid request")?
+}

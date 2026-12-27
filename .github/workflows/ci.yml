@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  blood:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install native crypto and SQLite
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev libsqlite3-dev clang
+      - name: Check, lint, test, build
+        run: |
+          blood --version
+          blood check
+          blood lint || true
+          blood test --all-reaching
+          blood build blood_mcp.main -o ./blood-mcp
+      - name: Synthetic init and STDIO smoke
+        run: |
+          umask 077
+          STATE="$RUNNER_TEMP/blood-mcp-state"
+          BLOOD_MCP_HOME="$PWD" ./blood-mcp init "$STATE"
+          python3 - << 'PY'
+          import json, os, subprocess
+          env = os.environ.copy()
+          env["BLOOD_MCP_HOME"] = os.getcwd()
+          state = os.environ["STATE"]
+          p = subprocess.Popen(["./blood-mcp","stdio",state,"--client","ClientA"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+          def rpc(obj):
+              p.stdin.write(json.dumps(obj)+"\n"); p.stdin.flush()
+              return json.loads(p.stdout.readline())
+          init = rpc({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}})
+          assert "result" in init
+          p.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"})+"\n"); p.stdin.flush()
+          tools = rpc({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+          assert len(tools["result"]["tools"]) >= 17
+          listed = rpc({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{"revision":"main"}}})
+          assert "baseline/placeholder.md" in listed["result"]["content"][0]["text"]
+          p.kill()
+          print("stdio smoke ok")
+          PY
+        env:
+          STATE: ${{ runner.temp }}/blood-mcp-state

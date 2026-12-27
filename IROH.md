@@ -1,23 +1,31 @@
-# Proposed private Iroh transport
+# Private Iroh transport
 
-Iroh can connect two authenticated endpoints using QUIC, with relay fallback if the endpoints cannot connect directly. An Endpoint ID identifies a peer; exchange it securely and keep the corresponding private key in the endpoint's protected device store. Relay traffic is encrypted end-to-end, but relay/direct addressing metadata is not necessarily anonymous. 
+Iroh can connect two authenticated endpoints using QUIC, with relay fallback. An Endpoint ID identifies a peer. Exchange it securely and keep the private key in the endpoint's protected store. Relay traffic is encrypted end-to-end; addressing metadata is not necessarily anonymous.
 
-A normal MCP client supports STDIO or Streamable HTTP, not a raw Iroh protocol. A client-side adapter would receive MCP requests from the agent's process and carry bounded framed messages over an authenticated Iroh stream. A server-side adapter would forward only those messages to the private MCP entry point. The bridge already supports authenticated Streamable HTTP on loopback. One possible design is an Iroh tunnel carrying the TLS connection to the protected MCP listener so exact HTTP host, bearer authorization, audience and server TLS validation still work. Do not expose a generic network or shell forwarder: fix the target service, port and protocol server-side. Do not accept arbitrary URL, socket destination, or command input.
+A normal MCP client speaks STDIO or Streamable HTTP. A client-side adapter receives MCP requests and carries **bounded framed** messages (512 KiB, matching this bridge's STDIO limit) over an authenticated Iroh stream. A server-side adapter forwards only those messages to the private MCP entry point.
 
-**Design only, not implementation.** No Iroh endpoint/client, relay, transport or real credential is provided by this repository. Verify the pinned Iroh API in the chosen adapter before implementing. Use independently generated server and client endpoint keypairs, bounded connection quotas, explicitly allowlisted peer Endpoint IDs, dedicated ALPN, handshake completion before processing requests, no 0-RTT mutations, and a separately authenticated, audience-bound MCP OAuth token even after Iroh peer verification. Prefer a dedicated owner-controlled host for the receiver and separate per-client identity; revoke endpoint allowlist entries and OAuth grants independently. Never publish private keys, tickets, access tokens, or real endpoint IDs with public source.
+This repository's Blood bridge already supports authenticated Streamable HTTP on loopback and bounded STDIO. An Iroh adapter should tunnel to that listener so Host, bearer authorization, audience, and TLS validation still apply. Do not expose a generic network or shell forwarder.
 
-Suggested acceptance test:
-1. Run both endpoints on synthetic workspaces. Independently pin each endpoint's ID. Verify an unregistered/mismatched peer is refused before application requests are parsed.
-2. Test direct peer and authorized relay fallback. Verify encrypted transport and exact service binding; do not claim IP anonymity.
-3. Test valid and invalid application tokens after peer authentication, wrong audience, expiration, revocation, and absence of credentials. All should fail closed except valid token+authorized peer.
-4. Test actual MCP list, read, CAS write, stale revision denial, submit, client-isolated queue, bounds, replay/duplicate handling, and owner review. Ensure no 0-RTT write and no generic port forwarding.
-5. Confirm independently that the intended agent app can run a local adapter under its supported STDIO mechanism, or access a compatible Streamable HTTP endpoint. No native Iroh support is assumed. Keep agent code and owner coordinator under separate OS/security identities.
-6. Verify removal of one peer/client does not revoke other authorized peers, and stop operator service if isolation cannot be proved.
+## Pairing, binding, and teardown
 
-Official references:
-- https://docs.iroh.computer/deployment/security-privacy
-- https://docs.iroh.computer/about/faq
-- https://docs.rs/iroh/latest/iroh/endpoint/struct.Endpoint.html
-- https://docs.rs/iroh/latest/iroh/endpoint/struct.Connection.html
-- https://docs.rs/iroh/latest/iroh/endpoint/struct.Connecting.html
-- https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization
+Borrow short-lived, single-use pairing from Deadbolt/Browse-style enrollment:
+
+1. The owner mints a pairing secret that expires quickly and can be used once.
+2. The client presents that secret only during enrollment, then stores its own endpoint key.
+3. The service records the peer Endpoint ID **and** the OAuth `client_id` / label it is allowed to present.
+4. Every forwarded MCP request still needs a valid audience-bound access token for that same client.
+5. Revoking the peer, the OAuth client, or a token **closes active Iroh connections** for that peer. Do not wait for idle timeout.
+6. No 0-RTT mutations. Handshake must complete before any request is parsed.
+
+The existing `iroh-adapter/` Rust candidate remains a source-only add-on. Update it to the Blood HTTP server (`./blood-mcp http`) and to tear down connections when `disabled.txt` or the peer allowlist changes. Design and local synthetic tests only; no live endpoints or credentials belong in this repository.
+
+## Suggested acceptance
+
+1. Synthetic workspaces; pin both endpoint IDs; refuse unregistered peers before parsing MCP.
+2. Direct peer and authorized relay fallback; do not claim IP anonymity.
+3. Valid/invalid application tokens after peer authentication.
+4. MCP list/read/CAS write, stale revision, guidance isolation, bounds, no 0-RTT write.
+5. Local STDIO adapter or Streamable HTTP; separate OS identities for agent and coordinator.
+6. Removing one peer does not revoke others; revocation drops active connections.
+
+Official references: https://docs.iroh.computer/deployment/security-privacy and https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization

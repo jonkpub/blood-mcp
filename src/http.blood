@@ -1,0 +1,275 @@
+namespace blood_mcp
+
+pub struct HttpConfig {
+    pub host: str
+    pub origin: str
+    pub resource: str
+    pub issuer: str
+}
+
+pub fn serve_http(mut rt: Runtime, cfg: HttpConfig, port: u16) -> u8 needs { std.sys.Stdio, std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let addr = 0x7f000001
+    let listener = std.os.tcp_listen(addr, port, 64) catch {
+        _ => {
+            std.sys.Stdio.eprintln("listen failed")
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("blood-mcp http 127.0.0.1")
+    let active: u64 = 0
+    while true {
+        if active >= 32 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let conn = std.os.accept(listener) catch { _ => continue }
+        active += 1
+        handle_conn(mut rt, cfg, conn)
+        std.sys.Net.close_quiet(move conn)
+        if active > 0 { active -= 1 }
+        if false { break }
+    }
+    std.sys.Net.close_quiet(move listener)
+    0
+}
+
+priv fn handle_conn(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let buf = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.zeroed(4096)
+    let slice = tmp.slice_mut(0, 4096)
+    let start = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now() - start > 15_000_000_000 { return }
+        let n = std.os.recv(conn, mut slice) catch { _ => return }
+        if n == 0 { break }
+        buf.push_bytes(slice[0..n])
+        if buf.len() > MAX_HTTP_BODY + 8192 { 
+            write_http(conn, 413, "text/plain", "too large", [])
+            return
+        }
+        if find_headers_end(buf) is .Some(_) { break }
+    }
+    let raw = buf.to_str() ?? ""
+    match parse_http(raw) {
+        .Err(code) => write_http(conn, code, "text/plain", "bad request", [])
+        .Ok(req) => route(mut rt, cfg, conn, req, buf)
+    }
+}
+
+struct HttpReq {
+    method: str
+    path: str
+    headers: Vec<(str, str)>
+    body_at: u64
+}
+
+enum Parsed {
+    Ok { req: HttpReq }
+    Err { code: u16 }
+}
+
+priv fn find_headers_end(buf: std.bytes.Bytes) -> Option<u64> {
+    let v = buf.view_of()
+    let i: u64 = 0
+    while i + 3 < v.len() {
+        if v[i] == '\r' && v[i + 1] == '\n' && v[i + 2] == '\r' && v[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_http(raw: str) -> Parsed {
+    let split = raw.find("\r\n\r\n") catch { _ => return .Err { code: 400 } }
+    let head = raw[0..split].clone()
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return .Err { code: 400 } }
+    let reqline = lines[0].split(" ")
+    if reqline.len() < 2 { return .Err { code: 400 } }
+    let headers = Vec.new<(str, str)>()
+    let seen = Map.new<str, bool>()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch { _ => return .Err { code: 400 } }
+        let name = ascii_lower_http(line[0..colon])
+        if seen.contains(name) { return .Err { code: 400 } }
+        seen.insert(name.clone(), true)
+        let value = line[colon + 1..line.len()].trim()
+        headers.push((name, value))
+    }
+    .Ok { req: HttpReq { method: reqline[0].clone(), path: reqline[1].clone(), headers, body_at: split + 4 } }
+}
+
+priv fn ascii_lower_http(s: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) {
+        if c >= 'A' && c <= 'Z' {
+            let b = std.bytes.Bytes.new()
+            b.push_byte((c + 32).to_u8())
+            out.push(b.to_str() ?? "")
+        } else {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(c.to_u8())
+            out.push(b.to_str() ?? "")
+        }
+    }
+    out
+}
+
+priv fn header(req: HttpReq, name: str) -> Option<str> {
+    for h in req.headers { if h.0 == name { return .Some(h.1.clone()) } }
+    .None
+}
+
+priv fn route(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd, req: HttpReq, raw: std.bytes.Bytes) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let host = header(req, "host") ?? ""
+    if host != cfg.host {
+        write_http(conn, 421, "text/plain", "misdirected", [])
+        return
+    }
+    if header(req, "origin") is .Some(origin) {
+        if origin != cfg.origin {
+            write_http(conn, 403, "text/plain", "forbidden", [])
+            return
+        }
+    }
+    if req.path == "/.well-known/oauth-protected-resource/mcp" && req.method == "GET" {
+        let body = "{\"resource\":"
+        body.push(std.json.encode(cfg.resource))
+        body.push(",\"authorization_servers\":[")
+        body.push(std.json.encode(cfg.issuer))
+        body.push("]}")
+        write_http(conn, 200, "application/json", body, [])
+        return
+    }
+    if req.path != "/mcp" || req.method != "POST" {
+        write_http(conn, 404, "text/plain", "not found", [])
+        return
+    }
+    let authz = header(req, "authorization") ?? ""
+    if !authz.starts_with("Bearer ") {
+        audit_auth_denied(mut rt.audit, rt.store)
+        write_http(conn, 401, "application/json", "{\"error\":\"unauthorized\"}", [("www-authenticate", challenge(cfg))])
+        return
+    }
+    let token = authz[7..authz.len()]
+    let principal = verify_bearer(mut rt.auth, rt.store.root, token) catch {
+        _ => {
+            audit_auth_denied(mut rt.audit, rt.store)
+            write_http(conn, 401, "application/json", "{\"error\":\"unauthorized\"}", [("www-authenticate", challenge(cfg))])
+            return
+        }
+    }
+    rt.principal = principal
+    rt.http = true
+    let body = raw.to_str() ?? ""
+    if req.body_at > body.len() {
+        write_http(conn, 400, "text/plain", "bad request", [])
+        return
+    }
+    let payload = body[req.body_at..body.len()]
+    if payload.len() > MAX_HTTP_BODY {
+        write_http(conn, 413, "text/plain", "too large", [])
+        return
+    }
+    let reply = handle_rpc(mut rt, payload)
+    write_http(conn, 200, "application/json", reply, [])
+}
+
+priv fn challenge(cfg: HttpConfig) -> str {
+    let s = "Bearer realm=\"mcp\", resource_metadata=\"https://"
+    s.push(cfg.host)
+    s.push("/.well-known/oauth-protected-resource/mcp\"")
+    s
+}
+
+pub fn handle_rpc(mut rt: Runtime, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let session_catalog = catalog() catch { _ => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}" }
+    let config = mcp.Session.Config.new("Blood Review", "3.0.0")
+    config.max_message_bytes = MAX_STDIO_LINE
+    let session = mcp.Session.new(config, session_catalog) catch { _ => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}" }
+    // Stateless HTTP: each POST is a fresh session. Handshake-era tools/call needs initialize first
+    // unless the client already sent initialize or a 2026-07-28 _meta protocol version.
+    if !payload.contains("\"initialize\"") && !payload.contains("server/discover") && !payload.contains("io.modelcontextprotocol/protocolVersion") {
+        let init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"http\",\"version\":\"1\"}}}"
+        let _ = session.feed(std.bytes.of_str(init))
+        let _ = session.take_outbound()
+        let ready = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let _ = session.feed(std.bytes.of_str(ready))
+        let _ = session.take_outbound()
+    }
+    let event = session.feed(std.bytes.of_str(payload))
+    if event is .Some(ev) {
+        match ev {
+            .CallTool(call) => {
+                let result = dispatch_tool(mut rt, call.name, call.arguments_raw) catch {
+                    err => {
+                        let _ = session.reply_tool(call.id, mcp.Tool.Result.error(err.message))
+                        return session.take_outbound()[0].bytes.to_str() ?? "{}"
+                    }
+                }
+                let _ = session.reply_tool(call.id, tool_result(result))
+            }
+            .ReadResource(request) => {
+                let body = read_resource(rt, request.uri) catch { _ => "{\"error\":\"not found\"}" }
+                let _ = session.reply_resource_contents(request.id, [.Text { uri: request.uri, mime_type: .Some("text/plain"), text: body }])
+            }
+            .ListResources(request) => {
+                let _ = session.reply_resources(request.id, resource_page(rt, request.cursor))
+            }
+            _ => ()
+        }
+    }
+    let out = session.take_outbound()
+    if out.len() == 0 { return "{}" }
+    out[0].bytes.to_str() ?? "{}"
+}
+
+priv fn tool_result(json: str) -> mcp.Tool.Result {
+    mcp.Tool.Result.text(json.clone())
+}
+
+priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource> needs { std.sys.Process, Native } {
+    let _ = cursor
+    let items = Vec.new<mcp.Resource>()
+    let ids = history(rt.store, rt.principal.identity.label) catch { _ => [] }
+    if ids.len() > 0 {
+        let files = snapshot(rt.store.repo, ids[0]) catch { _ => [] }
+        for f in files {
+            let uri = "blood://workspace/"
+            uri.push(f.path)
+            items.push(mcp.Resource { uri, name: f.path.clone(), mime_type: .Some("text/plain"), size: .Some(f.data.len()) })
+        }
+    }
+    mcp.Page { items, next_cursor: .None }
+}
+
+priv fn read_resource(rt: Runtime, uri: str) -> str needs { std.sys.Process, Native } fails { Rejected } {
+    require(uri.starts_with("blood://workspace/"), "not found")?
+    let path = uri[18..uri.len()]
+    let ids = history(rt.store, rt.principal.identity.label)?
+    let files = snapshot(rt.store.repo, ids[0])?
+    file_map_get(files, path) ?? fail reject("not found")
+}
+
+priv fn write_http(conn: std.os.Fd, status: u16, ctype: str, body: str, extra: [(str, str)]) needs { std.os.Libc } {
+    let reason = if status == 200 { "OK" } else if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else if status == 413 { "Payload Too Large" } else if status == 421 { "Misdirected Request" } else { "Bad Request" }
+    let head = "HTTP/1.1 "
+    std.text.push_u64(mut head, status.to_u64())
+    head.push(" ")
+    head.push(reason)
+    head.push("\r\nContent-Type: ")
+    head.push(ctype)
+    head.push("\r\nContent-Length: ")
+    std.text.push_u64(mut head, body.len())
+    head.push("\r\nConnection: close\r\n")
+    for h in extra {
+        head.push(h.0)
+        head.push(": ")
+        head.push(h.1)
+        head.push("\r\n")
+    }
+    head.push("\r\n")
+    head.push(body)
+    std.os.send_all(conn, std.bytes.of_str(head)) ?? ()
+}

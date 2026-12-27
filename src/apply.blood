@@ -1,0 +1,189 @@
+namespace blood_mcp
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct Change {
+    pub action: str
+    pub path: str
+    pub sha256: str = ""
+    pub text: str = ""
+    pub destination: str = ""
+}
+
+pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Change>, dry_run: bool, idem: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    let ids = history(store, label)?
+    require(revision == ids[0], "revision conflict")?
+    require(changes.len() >= 1 && changes.len() <= 24, "invalid request")?
+    require(ids.len() < MAX_HISTORY + 1, "history limit")?
+    if idem.len() > 0 {
+        if idem_lookup(store, label, idem)? is .Some(prev) {
+            return prev
+        }
+    }
+    let files = snapshot(store.repo, revision)?
+    let before = files.clone()
+    let touched = Vec.new<str>()
+    for op in changes {
+        require(path_ok(op.path, true), "protected or unknown root")?
+        require(!contains_str(touched, op.path), "invalid request")?
+        touched.push(op.path.clone())
+        if op.action == "create" {
+            require(file_map_get(files, op.path) is .None, "already exists")?
+            require(op.text.len() > 0 || op.text.len() == 0, "invalid request")?
+            files = put_file(files, op.path, op.text)
+        } else if op.action == "write" {
+            let cur = file_map_get(files, op.path) ?? fail reject("file conflict")
+            require(sha256_hex(std.bytes.of_str(cur))? == op.sha256, "file conflict")?
+            files = put_file(files, op.path, op.text)
+        } else if op.action == "delete" {
+            let cur = file_map_get(files, op.path) ?? fail reject("file conflict")
+            require(sha256_hex(std.bytes.of_str(cur))? == op.sha256, "file conflict")?
+            files = drop_file(files, op.path)
+        } else if op.action == "rename" {
+            require(path_ok(op.destination, true), "protected or unknown root")?
+            require(!contains_str(touched, op.destination), "invalid request")?
+            let cur = file_map_get(files, op.path) ?? fail reject("file conflict")
+            require(sha256_hex(std.bytes.of_str(cur))? == op.sha256, "file conflict")?
+            require(file_map_get(files, op.destination) is .None, "already exists")?
+            touched.push(op.destination.clone())
+            files = drop_file(files, op.path)
+            files = put_file(files, op.destination, cur)
+        } else {
+            fail reject("unknown action")
+        }
+    }
+    validate_files(files)?
+    if same_files(before, files) {
+        return encode_apply(revision, revision, "noop", touched)
+    }
+    if dry_run {
+        return encode_apply(revision, revision, "preview", touched)
+    }
+    enforce_quota(store, label)?
+    let msg = "review batch "
+    msg.push(sha256_hex(std.bytes.of_str(std.json.encode(changes)))?)
+    let new = commit_files(store.repo, files, .Some(revision.clone()), msg)?
+    git_ok(store.repo, ["update-ref", client_ref(label), new.clone(), revision.clone()])?
+    let result = encode_apply(new, revision, "unmerged", touched)
+    if idem.len() > 0 { idem_store(store, label, idem, result.clone())? }
+    result
+}
+
+priv fn encode_apply(revision: str, parent: str, status: str, changed: Vec<str>) -> str {
+    let s = "{\"revision\":"
+    s.push(std.json.encode(revision))
+    s.push(",\"parent\":")
+    s.push(std.json.encode(parent))
+    s.push(",\"status\":")
+    s.push(std.json.encode(status))
+    s.push(",\"changed\":")
+    s.push(std.json.encode(changed))
+    s.push("}")
+    s
+}
+
+priv fn contains_str(items: Vec<str>, want: str) -> bool {
+    for x in items { if x == want { return true } }
+    false
+}
+
+priv fn put_file(files: Vec<FileRec>, path: str, text: str) -> Vec<FileRec> {
+    let out = Vec.new<FileRec>()
+    let replaced = false
+    for f in files {
+        if f.path == path {
+            out.push(FileRec { path: path.clone(), data: text.clone() })
+            replaced = true
+        } else {
+            out.push(f.clone())
+        }
+    }
+    if !replaced { out.push(FileRec { path: path.clone(), data: text.clone() }) }
+    out
+}
+
+priv fn drop_file(files: Vec<FileRec>, path: str) -> Vec<FileRec> {
+    let out = Vec.new<FileRec>()
+    for f in files { if f.path != path { out.push(f.clone()) } }
+    out
+}
+
+priv fn idem_path(store: Store, label: str, key: str) -> str needs { Native } fails { Rejected } {
+    let name = sha256_hex(std.bytes.of_str(key))?
+    join_path(join_path(store.root, "idem"), "${label}-$name")
+}
+
+priv fn idem_lookup(store: Store, label: str, key: str) -> Option<str> needs { std.sys.Fs, Native } fails { Rejected } {
+    let path = idem_path(store, label, key)?
+    let _ = std.sys.Fs.lstat(path) catch { _ => return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 16_384) catch { _ => fail reject("idempotency unavailable") }
+    .Some(bytes_to_str(data)?)
+}
+
+priv fn idem_store(store: Store, label: str, key: str, value: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let dir = join_path(store.root, "idem")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    let path = idem_path(store, label, key)?
+    std.sys.Fs.write_durable(path, std.bytes.of_str(value), .Stable) catch { _ => fail reject("idempotency unavailable") }
+}
+
+priv fn enforce_quota(store: Store, label: str) needs { Native, std.sys.Process } fails { Rejected } {
+    let total = Native.dir_bytes(std.bytes.of_str(store.root))
+    require(total >= 0 && total < 536_870_912, "storage quota exceeded")?
+    let ids = history(store, label) catch { _ => fail reject("storage quota exceeded") }
+    require(ids.len() <= 400, "client history quota exceeded")?
+}
+
+pub fn revert_to(store: Store, label: str, revision: str, target: str) -> str needs { std.sys.Process, Native } fails { Rejected } {
+    let ids = history(store, label)?
+    require(revision == ids[0], "revision conflict")?
+    let resolved = resolve_revision(store, label, target)?
+    let files = snapshot(store.repo, resolved)?
+    let current = snapshot(store.repo, revision)?
+    if same_files(files, current) {
+        return encode_apply(revision, revision, "noop", [])
+    }
+    let msg = "revert to "
+    msg.push(resolved)
+    let new = commit_files(store.repo, files, .Some(revision.clone()), msg)?
+    git_ok(store.repo, ["update-ref", client_ref(label), new.clone(), revision.clone()])?
+    encode_apply(new, revision, "unmerged", [])
+}
+
+pub fn diff_revisions(store: Store, label: str, from: str, to: str) -> str needs { std.sys.Process, Native } fails { Rejected } {
+    let a = resolve_revision(store, label, from)?
+    let b = resolve_revision(store, label, to)?
+    let left = snapshot(store.repo, a)?
+    let right = snapshot(store.repo, b)?
+    let s = "{\"from\":"
+    s.push(std.json.encode(a))
+    s.push(",\"to\":")
+    s.push(std.json.encode(b))
+    s.push(",\"changes\":[")
+    let first = true
+    for f in right {
+        match file_map_get(left, f.path) {
+            .None => {
+                if !first { s.push(",") }
+                first = false
+                s.push("{\"path\":"); s.push(std.json.encode(f.path)); s.push(",\"action\":\"create\"}")
+            }
+            .Some(old) => {
+                if old != f.data {
+                    if !first { s.push(",") }
+                    first = false
+                    s.push("{\"path\":"); s.push(std.json.encode(f.path)); s.push(",\"action\":\"write\"}")
+                }
+            }
+        }
+    }
+    for f in left {
+        if file_map_get(right, f.path) is .None {
+            if !first { s.push(",") }
+            first = false
+            s.push("{\"path\":"); s.push(std.json.encode(f.path)); s.push(",\"action\":\"delete\"}")
+        }
+    }
+    s.push("]}")
+    s
+}

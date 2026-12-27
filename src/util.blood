@@ -1,0 +1,90 @@
+namespace blood_mcp
+
+pub const MAX_HTTP_BODY: u64 = 524_288
+pub const MAX_STDIO_LINE: u64 = 524_288
+pub const MAX_FILE_BYTES: u64 = 65_536
+pub const MAX_SNAPSHOT_BYTES: u64 = 2_097_152
+pub const MAX_FILES: u64 = 256
+pub const MAX_HISTORY: u64 = 1_000
+pub const GIT_TIMEOUT_NS: u64 = 8_000_000_000
+pub const LOCK_TIMEOUT_MS: i64 = 2_000
+pub const REQUEST_DEADLINE_MS: i64 = 15_000
+
+pub fn hex_of(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+pub fn sha256_hex(data: [u8]) -> str needs { Native } fails { Rejected } {
+    let out = std.bytes.Bytes.zeroed(32)
+    let slice = out.slice_mut(0, 32)
+    require(Native.sha256(data, mut slice) == 0, "hash failed")?
+    hex_of(slice)
+}
+
+pub fn hmac_hex(key: [u8], data: [u8]) -> str needs { Native } fails { Rejected } {
+    let out = std.bytes.Bytes.zeroed(32)
+    let slice = out.slice_mut(0, 32)
+    require(Native.hmac_sha256(key, data, mut slice) == 0, "hmac failed")?
+    hex_of(slice)
+}
+
+pub fn identity_json(kind: str, subject: str, client_id: str, label: str) -> str {
+    std.json.encode(Identity { kind: kind.clone(), subject: subject.clone(), client_id: client_id.clone(), label: label.clone() })
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Identity {
+    pub kind: str
+    pub subject: str
+    pub client_id: str
+    pub label: str
+}
+
+pub fn json_escape_params(values: Vec<str>) -> str {
+    std.json.encode(values)
+}
+
+pub fn json_escape_mixed_i64(text: Vec<str>, nums: Vec<i64>) -> str {
+    let _ = text
+    let _ = nums
+    "[]"
+}
+
+pub fn is_hex40(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for c in s.chars() {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for c in s.chars() {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn wall_seconds() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn join_path(a: str, b: str) -> str {
+    std.path.join(a, b)
+}
+
+pub fn read_private(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs, Native } fails { Rejected } {
+    require(Native.private_file(std.bytes.of_str(path), max) == 0, "unavailable")?
+    std.sys.Fs.read_regular_bounded_nofollow(path, max) catch { _ => fail reject("unavailable") }
+}
+
+pub fn bytes_to_str(b: std.bytes.Bytes) -> str fails { Rejected } {
+    b.to_str() catch { _ => fail reject("invalid utf-8") }
+}

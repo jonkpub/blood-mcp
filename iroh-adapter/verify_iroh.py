@@ -15,8 +15,9 @@ def read_line(proc, seconds=15):
 
 async def test(binary,source,root):
     state=root/'state'
-    main=subprocess.check_output([sys.executable,'-B',str(source/'server.py'),'init',str(state)],text=True).strip()
-    cfg=dict(resource='https://project.example.invalid/mcp',issuer='https://issuer.example.invalid/',clients=[dict(label='ClientA',client_id='client-a-test',subject='user-test'),dict(label='ClientB',client_id='client-b-test',subject='user-test')])
+    env=os.environ.copy(); env['BLOOD_MCP_HOME']=str(source)
+    main=subprocess.check_output([str(source/'blood-mcp'),'init',str(state)],text=True,env=env).strip()
+    cfg=dict(resource='https://project.example.invalid/mcp',issuer='https://issuer.example.invalid/',clients=[dict(label='ClientA',client_id='client-a-test',subject='user-test',role='member'),dict(label='ClientB',client_id='client-b-test',subject='user-test',role='viewer')])
     (state/'oauth.json').write_text(json.dumps(cfg))
     key=rsa.generate_private_key(65537,2048)
     (state/'public.pem').write_bytes(key.public_key().public_bytes(ser.Encoding.PEM,ser.PublicFormat.SubjectPublicKeyInfo))
@@ -33,7 +34,7 @@ async def test(binary,source,root):
     allow=root/'allowed.txt';allow.write_text(peer_id+'\n');allow.chmod(0o600);addrfile=root/'server.json'
     with socket.socket() as sk:
         sk.bind(('127.0.0.1',8716)) # Stop if port already occupied; never touch existing service.
-    backend=subprocess.Popen([sys.executable,'-B',str(source/'server.py'),'http',str(state),'--port','8716'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    backend=subprocess.Popen([str(source/'blood-mcp'),'http',str(state),'--port','8716'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env)
     relay=None
     try:
         for i in range(100):
@@ -70,7 +71,7 @@ async def test(binary,source,root):
         params=StdioServerParameters(command=str(binary),args=['stdio',str(peer_key),str(addrfile),server_id,str(good),'local'])
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
-            assert len((await session.list_tools()).tools)==11
+            assert len((await session.list_tools()).tools)>=17
             q=await session.call_tool('workspace_list',{})
             assert not q.isError
             body=q.structuredContent

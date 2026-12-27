@@ -1,0 +1,73 @@
+namespace blood_mcp
+
+pub struct Audit {
+    pub path: str
+    pub fail_count: u64
+    pub fail_window_start: u64
+}
+
+pub fn audit_open(state: str) -> Audit {
+    Audit { path: join_path(state, "audit.jsonl"), fail_count: 0, fail_window_start: 0 }
+}
+
+pub fn audit_write(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native } {
+    // Logging must never change the caller-visible auth result.
+    let line = row.clone()
+    line.push("\n")
+    rotate_if_needed(audit.path)
+    let existing = std.sys.Fs.read_regular_bounded_nofollow(audit.path, 8_388_608) catch { _ => std.bytes.Bytes.new() }
+    let next = existing.to_str() ?? ""
+    next.push(line)
+    std.sys.Fs.write_durable(audit.path, std.bytes.of_str(next), .Stable) ?? ()
+    let _ = Native.chmod(std.bytes.of_str(audit.path), 0o600)
+    let _ = store
+}
+
+priv fn rotate_if_needed(path: str) needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return }
+    if st.len > 4_194_304 {
+        let bak = path.clone()
+        bak.push(".1")
+        std.sys.Fs.copy_file(path, bak) ?? 0
+        std.sys.Fs.write_durable(path, [], .Stable) ?? ()
+    }
+}
+
+pub fn audit_auth_denied(mut audit: Audit, store: Store) needs { std.sys.Fs, std.sys.Clock, Native } {
+    let now = std.sys.Clock.now()
+    if audit.fail_window_start == 0 || now - audit.fail_window_start > 60_000_000_000 {
+        if audit.fail_count > 0 {
+            let row = auth_row(store, audit.fail_count)
+            audit_write(mut audit, store, row)
+        }
+        audit.fail_count = 1
+        audit.fail_window_start = now
+    } else {
+        audit.fail_count += 1
+        if audit.fail_count == 1 || audit.fail_count % 25 == 0 {
+            audit_write(mut audit, store, auth_row(store, audit.fail_count))
+        }
+    }
+}
+
+priv fn auth_row(store: Store, count: u64) -> str needs { Native } {
+    let mac = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str("auth_denied")) ?? "0"
+    let s = "{\"status\":\"auth_denied\",\"count\":"
+    std.text.push_u64(mut s, count)
+    s.push(",\"actor\":\"")
+    s.push(mac)
+    s.push("\"}")
+    s
+}
+
+pub fn audit_event(mut audit: Audit, store: Store, actor: str, tool: str, status: str) needs { std.sys.Fs, std.sys.Clock, Native } {
+    let actor_mac = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str(actor)) ?? "0"
+    let s = "{\"status\":\""
+    s.push(status)
+    s.push("\",\"tool\":\"")
+    s.push(tool)
+    s.push("\",\"actor\":\"")
+    s.push(actor_mac)
+    s.push("\"}")
+    audit_write(mut audit, store, s)
+}

@@ -1,0 +1,304 @@
+namespace blood_mcp
+
+pub struct Runtime {
+    pub store: Store
+    pub inbox: Inbox
+    pub audit: Audit
+    pub auth: AuthState
+    pub principal: Principal
+    pub http: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct EmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ListArgs { revision: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct HistoryArgs { offset: u64 = 0, cursor: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ReadArgs { path: str, revision: str = "", offset: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SearchArgs { query: str, revision: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ApplyArgs { revision: str, changes: Vec<Change>, idempotency_key: str = "", dry_run: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DiffArgs { from: str = "main", to: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RevertArgs { revision: str, target: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ArtifactRead { artifact: str, offset: u64, limit: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ProposeArgs { artifact: str, base_sha256: str, suggestion: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct GuideArgs { alias: str, revision: str, message: str, idempotency_key: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PathRev { path: str, revision: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CallerArgs { name: str, path: str, revision: str = "" }
+
+pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    require(tool_allowed(rt.principal, name), "permission denied")?
+    if rt.http { recheck_principal(mut rt.auth, rt.store.root, rt.principal.clone())? }
+    let lock_path = join_path(rt.store.root, "bridge.lock")
+    let lock = std.sys.Fs.lock_path_within(lock_path, std.time.millis(LOCK_TIMEOUT_MS)) catch { _ => fail reject("busy") }
+    let result = dispatch_locked(mut rt, name, arguments_raw) catch {
+        err => {
+            std.sys.Fs.Lock.release(move lock)
+            fail err
+        }
+    }
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "intent")
+    let outcome = try { dispatch_inner(rt, name, arguments_raw)? } catch {
+        err => {
+            audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "rejected")
+            fail err
+        }
+    }
+    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "ok")
+    outcome
+}
+
+priv fn dispatch_inner(rt: Runtime, name: str, raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    let label = rt.principal.identity.label.clone()
+    if name == "projects" {
+        let _ = std.json.decode<EmptyArgs>(raw) catch { _ => fail reject("invalid request") }
+        return "{\"artifacts\":[{\"project\":\"example\",\"version\":\"1.0.0\",\"artifact\":\"demo.placeholder\",\"sha256\":\"synthetic\",\"bytes\":54}]}"
+    }
+    if name == "read_artifact" {
+        let a = std.json.decode<ArtifactRead>(raw) catch { _ => fail reject("invalid request") }
+        require(a.artifact == "demo.placeholder" && a.limit >= 1 && a.limit <= 1024, "invalid request")?
+        let text = "Synthetic placeholder artifact. No real project data."
+        require(a.offset <= text.len(), "invalid request")?
+        let end = if a.offset + a.limit < text.len() { a.offset + a.limit } else { text.len() }
+        let s = "{\"artifact\":\"demo.placeholder\",\"text\":"
+        s.push(std.json.encode(text[a.offset..end]))
+        s.push("}")
+        return s
+    }
+    if name == "propose" {
+        let a = std.json.decode<ProposeArgs>(raw) catch { _ => fail reject("invalid request") }
+        require(a.artifact == "demo.placeholder" && a.suggestion.len() > 0 && a.suggestion.len() <= 2000, "invalid request")?
+        require(!has_forbidden_text(a.suggestion), "invalid request")?
+        recover_proposals(rt.store.root)?
+        return "{\"status\":\"pending_review\",\"receipt\":\"synthetic\"}"
+    }
+    if name == "workspace_list" {
+        let a = std.json.decode<ListArgs>(raw) catch { _ => fail reject("invalid request") }
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        let files = snapshot(rt.store.repo, rev)?
+        return list_json(rt.store, rev, files)?
+    }
+    if name == "workspace_history" {
+        let a = std.json.decode<HistoryArgs>(raw) catch { _ => fail reject("invalid request") }
+        let ids = history(rt.store, label)?
+        let off = a.offset
+        let s = "{\"revisions\":["
+        let i = off
+        let n: u64 = 0
+        while i < ids.len() && n < 50 {
+            if n > 0 { s.push(",") }
+            s.push(std.json.encode(ids[i]))
+            i += 1
+            n += 1
+        }
+        s.push("],\"total\":")
+        std.text.push_u64(mut s, ids.len())
+        s.push(",\"latest\":")
+        s.push(std.json.encode(ids[0]))
+        s.push(",\"main\":")
+        s.push(std.json.encode(rt.store.main))
+        s.push("}")
+        return s
+    }
+    if name == "workspace_read" {
+        let a = std.json.decode<ReadArgs>(raw) catch { _ => fail reject("invalid request") }
+        require(path_ok(a.path, false), "invalid request")?
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        let files = snapshot(rt.store.repo, rev)?
+        let text = file_map_get(files, a.path) ?? fail reject("invalid request")
+        require(a.offset <= text.len(), "invalid request")?
+        let end = if a.offset + 12000 < text.len() { a.offset + 12000 } else { text.len() }
+        let s = "{\"revision\":"
+        s.push(std.json.encode(rev))
+        s.push(",\"sha256\":")
+        s.push(std.json.encode(sha256_hex(std.bytes.of_str(text))?))
+        s.push(",\"text\":")
+        s.push(std.json.encode(text[a.offset..end]))
+        s.push("}")
+        return s
+    }
+    if name == "workspace_search" {
+        let a = std.json.decode<SearchArgs>(raw) catch { _ => fail reject("invalid request") }
+        require(a.query.len() > 0 && a.query.len() <= 100 && !a.query.contains("\n"), "invalid request")?
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        let files = snapshot(rt.store.repo, rev)?
+        return search_json(files, a.query)
+    }
+    if name == "workspace_apply" || name == "workspace_preview" {
+        let a = std.json.decode<ApplyArgs>(raw) catch { _ => fail reject("invalid request") }
+        let dry = name == "workspace_preview" || a.dry_run
+        if !dry { require(has_scope(rt.principal.scopes, "blood.write"), "permission denied")? }
+        return apply_changes(rt.store, label, a.revision, a.changes, dry, a.idempotency_key)?
+    }
+    if name == "workspace_diff" {
+        let a = std.json.decode<DiffArgs>(raw) catch { _ => fail reject("invalid request") }
+        return diff_revisions(rt.store, label, a.from, a.to)?
+    }
+    if name == "workspace_revert" {
+        let a = std.json.decode<RevertArgs>(raw) catch { _ => fail reject("invalid request") }
+        return revert_to(rt.store, label, a.revision, a.target)?
+    }
+    if name == "workspace_symbols" || name == "workspace_diagnostics" {
+        let a = std.json.decode<PathRev>(raw) catch { _ => fail reject("invalid request") }
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        let files = snapshot(rt.store.repo, rev)?
+        let text = file_map_get(files, a.path) ?? fail reject("invalid request")
+        if name == "workspace_symbols" { return review_symbols(a.path, text)? }
+        return review_lint(a.path, text)?
+    }
+    if name == "workspace_callers" {
+        let a = std.json.decode<CallerArgs>(raw) catch { _ => fail reject("invalid request") }
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        let files = snapshot(rt.store.repo, rev)?
+        let text = file_map_get(files, a.path) ?? fail reject("invalid request")
+        return review_callers(a.name, a.path, text)?
+    }
+    if name == "agent_status" {
+        let _ = std.json.decode<EmptyArgs>(raw) catch { _ => fail reject("invalid request") }
+        return agent_status(rt.inbox, rt.store)?
+    }
+    if name == "agent_guidance_submit" {
+        let a = std.json.decode<GuideArgs>(raw) catch { _ => fail reject("invalid request") }
+        let actor = identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label)
+        return guidance_submit(rt.inbox, rt.store, actor, label, a.alias, a.revision, a.message, a.idempotency_key)?
+    }
+    if name == "agent_guidance_status" {
+        let actor = identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label)
+        return guidance_inbox(rt.inbox, rt.store, actor)?
+    }
+    fail reject("unknown tool")
+}
+
+priv fn list_json(store: Store, rev: str, files: Vec<FileRec>) -> str needs { Native } fails { Rejected } {
+    let s = "{\"revision\":"
+    s.push(std.json.encode(rev))
+    s.push(",\"main\":")
+    s.push(std.json.encode(store.main))
+    s.push(",\"files\":[")
+    for i in 0..files.len() {
+        if i > 0 { s.push(",") }
+        s.push("{\"path\":")
+        s.push(std.json.encode(files[i].path))
+        s.push(",\"bytes\":")
+        std.text.push_u64(mut s, files[i].data.len())
+        s.push(",\"sha256\":")
+        s.push(std.json.encode(sha256_hex(std.bytes.of_str(files[i].data))?))
+        s.push("}")
+    }
+    s.push("]}")
+    s
+}
+
+priv fn search_json(files: Vec<FileRec>, query: str) -> str {
+    let s = "{\"hits\":["
+    let n: u64 = 0
+    for f in files {
+        let line_no = 1
+        for line in f.data.lines() {
+            if line.contains(query) {
+                if n > 0 { s.push(",") }
+                s.push("{\"path\":")
+                s.push(std.json.encode(f.path))
+                s.push(",\"line\":")
+                std.text.push_u64(mut s, line_no)
+                s.push("}")
+                n += 1
+                if n == 50 {
+                    s.push("],\"capped\":true}")
+                    return s
+                }
+            }
+            line_no += 1
+        }
+    }
+    s.push("],\"capped\":false}")
+    s
+}
+
+pub fn recover_proposals(root: str) needs { std.sys.Fs } fails { Rejected } {
+    let dir = join_path(root, "pending")
+    let _ = std.sys.Fs.lstat(dir) catch { _ => return }
+    let entries = std.sys.Fs.list(dir) catch { _ => fail reject("proposal store unavailable") }
+    for e in entries {
+        if e.name.starts_with(".new-") {
+            // leftover temp files from interrupted hard-link commits
+            let _ = e
+        }
+    }
+}
+
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(
+        tools: [
+        tool("projects", "Generic synthetic artifacts.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}", true, false)?,
+        tool("read_artifact", "Read 1 to 1024 bytes from a v1 artifact.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"artifact\",\"offset\",\"limit\"],\"properties\":{\"artifact\":{\"type\":\"string\",\"maxLength\":80},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65536},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1024}}}", true, false)?,
+        tool("propose", "Queue a v1 suggestion for review.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"artifact\",\"base_sha256\",\"suggestion\"],\"properties\":{\"artifact\":{\"type\":\"string\"},\"base_sha256\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64},\"suggestion\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":2000}}}", false, false)?,
+        tool("workspace_list", "List files. Blank revision selects the caller review tip. main selects the immutable seed.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
+        tool("workspace_history", "Read up to 50 commit IDs newest first.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1000},\"cursor\":{\"type\":\"string\",\"maxLength\":16}}}", true, false)?,
+        tool("workspace_read", "Read a UTF-8 text file in 12000 character chunks.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\",\"maxLength\":220},\"revision\":{\"type\":\"string\",\"maxLength\":40},\"offset\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
+        tool("workspace_search", "Literal case-sensitive search, at most 50 matching lines.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100},\"revision\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
+        tool("workspace_preview", "Dry-run an atomic edit without committing.", apply_schema(), true, false)?,
+        tool("workspace_apply", "Atomic edit on the caller review branch.", apply_schema(), false, true)?,
+        tool("workspace_diff", "Diff two revisions on the caller review branch.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"from\":{\"type\":\"string\",\"maxLength\":40},\"to\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
+        tool("workspace_revert", "Create a new review commit restoring a prior revision.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"revision\",\"target\"],\"properties\":{\"revision\":{\"type\":\"string\",\"minLength\":40,\"maxLength\":40},\"target\":{\"type\":\"string\",\"maxLength\":40}}}", false, true)?,
+        tool("workspace_symbols", "Text-only symbol map. Does not execute workspace files.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}}}", true, false)?,
+        tool("workspace_callers", "Text-only caller search. Does not execute workspace files.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\",\"path\"],\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":80},\"path\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}}}", true, false)?,
+        tool("workspace_diagnostics", "Text-only lint diagnostics. Does not execute workspace files.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}}}", true, false)?,
+        tool("agent_status", "List sanitized project-only agent status.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}", true, false)?,
+        tool("agent_guidance_submit", "Queue bounded project guidance.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"alias\",\"revision\",\"message\",\"idempotency_key\"],\"properties\":{\"alias\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\",\"minLength\":40,\"maxLength\":40},\"message\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1600},\"idempotency_key\":{\"type\":\"string\",\"minLength\":16,\"maxLength\":64}}}", false, false)?,
+        tool("agent_guidance_status", "View your own submitted guidance.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"offset\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
+        ],
+        resources: .Dynamic,
+        resource_templates: [mcp.Resource.Template { uri_template: "blood://workspace/{path}", name: "workspace-file", mime_type: .Some("text/plain") }],
+    )?
+}
+
+priv fn apply_schema() -> str {
+    "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"revision\",\"changes\"],\"properties\":{\"revision\":{\"type\":\"string\",\"minLength\":40,\"maxLength\":40},\"idempotency_key\":{\"type\":\"string\",\"maxLength\":64},\"dry_run\":{\"type\":\"boolean\"},\"changes\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":24,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"action\",\"path\"],\"properties\":{\"action\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"maxLength\":220},\"sha256\":{\"type\":\"string\"},\"text\":{\"type\":\"string\",\"maxLength\":65536},\"destination\":{\"type\":\"string\",\"maxLength\":220}}}}}}"
+}
+
+priv fn tool(name: str, desc: str, schema: str, read_only: bool, destructive: bool) -> mcp.Tool fails { mcp.Error } {
+    let parsed = mcp.Schema.parse(schema)?
+    let t = mcp.Tool.new(name.clone(), desc.clone(), move parsed)
+    t.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(read_only), destructive_hint: .Some(destructive), open_world_hint: .Some(false) })
+}
