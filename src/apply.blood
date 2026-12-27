@@ -41,6 +41,12 @@ pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Chang
             let cur = file_map_get(files, op.path) ?? fail reject("file conflict")
             require(sha256_hex(std.bytes.of_str(cur))? == op.sha256, "file conflict")?
             files = drop_file(files, op.path)
+        } else if op.action == "patch" {
+            let cur = file_map_get(files, op.path) ?? fail reject("file conflict")
+            require(sha256_hex(std.bytes.of_str(cur))? == op.sha256, "file conflict")?
+            let patched = diff.apply_unified(std.bytes.of_str(cur), std.bytes.of_str(op.text)) catch { _ => fail reject("file conflict") }
+            let text = patched.to_str() catch { _ => fail reject("invalid request") }
+            files = put_file(files, op.path, text)
         } else if op.action == "rename" {
             require(path_ok(op.destination, true), "protected or unknown root")?
             require(!contains_str(touched, op.destination), "invalid request")?
@@ -62,18 +68,68 @@ pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Chang
         return encode_apply(revision, revision, "preview", touched)
     }
     enforce_quota(store, label)?
+    reconcile_idem(store, label)?
     let msg = "review batch "
-    msg.push(sha256_hex(std.bytes.of_str(std.json.encode(changes)))?)
+    msg.push(request_digest.clone())
+    if idem.len() > 0 {
+        msg.push(" idem ")
+        msg.push(sha256_hex(std.bytes.of_str(idem))?)
+    }
     let new = commit_files(store.repo, files, .Some(revision.clone()), msg)?
-    git_ok(store.repo, ["update-ref", client_ref(label), new.clone(), revision.clone()])?
-    let result = encode_apply(new, revision, "unmerged", touched)
+    let result = encode_apply(new.clone(), revision.clone(), "unmerged", touched)
+    if idem.len() > 0 {
+        // Durable intent lands before the branch moves, so a crash can finish the receipt.
+        idem_intent(store, label, idem, request_digest.clone(), revision.clone(), new.clone(), result.clone())?
+    }
+    git_ok(store.repo, ["update-ref", client_head(store, label), new.clone(), revision.clone()])?
     if idem.len() > 0 {
         let stored = request_digest.clone()
         stored.push("\n")
         stored.push(result)
         idem_store(store, label, idem, stored)?
+        idem_clear_intent(store, label, idem)?
     }
+    record_change(store, label, new.clone())?
     result
+}
+
+pub fn reconcile_idem(store: Store, label: str) needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    let dir = join_path(store.root, "idem")
+    let _ = std.sys.Fs.lstat(dir) catch { _ => return }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    let prefix = label.clone()
+    prefix.push("-intent-")
+    for e in entries {
+        if !e.name.starts_with(prefix) { continue }
+        let path = join_path(dir, e.name)
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 32_768) catch { _ => continue }
+        let text = bytes_to_str(data) catch { _ => continue }
+        let lines = text.lines()
+        if lines.len() < 5 { continue }
+        let parent = lines[2].clone()
+        let new = lines[3].clone()
+        let tip = history(store, label) catch { _ => continue }
+        if tip.len() > 0 && tip[0] == new {
+            let receipt = lines[0].clone()
+            receipt.push("\n")
+            receipt.push(lines[4])
+            let dest = join_path(dir, e.name.replace("-intent-", "-"))
+            std.sys.Fs.write_durable(dest, std.bytes.of_str(receipt), .Stable) ?? ()
+            std.sys.Fs.remove(path) ?? ()
+        } else if tip.len() > 0 && tip[0] == parent {
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+}
+
+pub fn op_status(store: Store, label: str, key: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    require(key.len() >= 16 && key.len() <= 64, "invalid request")?
+    reconcile_idem(store, label)?
+    if idem_lookup(store, label, key)? is .Some(prev) {
+        require(prev.len() > 65, "idempotency unavailable")?
+        return prev[65..prev.len()].clone()
+    }
+    "{\"status\":\"unknown\"}"
 }
 
 priv fn encode_apply(revision: str, parent: str, status: str, changed: Vec<str>) -> str {
@@ -134,14 +190,59 @@ priv fn idem_store(store: Store, label: str, key: str, value: str) needs { std.s
     std.sys.Fs.write_durable(path, std.bytes.of_str(value), .Stable) catch { _ => fail reject("idempotency unavailable") }
 }
 
-priv fn enforce_quota(store: Store, label: str) needs { Native, std.sys.Process } fails { Rejected } {
+priv fn idem_intent(store: Store, label: str, key: str, digest: str, parent: str, new: str, result: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let dir = join_path(store.root, "idem")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    let name = sha256_hex(std.bytes.of_str(key))?
+    let path = join_path(dir, "${label}-intent-$name")
+    let body = digest.clone()
+    body.push("\n")
+    body.push(digest)
+    body.push("\n")
+    body.push(parent)
+    body.push("\n")
+    body.push(new)
+    body.push("\n")
+    body.push(result)
+    body.push("\n")
+    std.sys.Fs.write_durable(path, std.bytes.of_str(body), .Stable) catch { _ => fail reject("idempotency unavailable") }
+}
+
+priv fn idem_clear_intent(store: Store, label: str, key: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let name = sha256_hex(std.bytes.of_str(key))?
+    let path = join_path(join_path(store.root, "idem"), "${label}-intent-$name")
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn record_change(store: Store, label: str, revision: str) needs { std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
+    let dir = join_path(store.root, "changes")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    let path = join_path(dir, label)
+    let fd = std.sys.Fs.open(path, .Append) catch {
+        _ => std.sys.Fs.open(path, .ReadWriteCreate) catch { _ => fail reject("change feed unavailable") }
+    }
+    let line = revision.clone()
+    line.push("\n")
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line)) catch {
+        err => {
+            std.sys.Fs.close(move fd) ?? ()
+            let _ = err
+            fail reject("change feed unavailable")
+        }
+    }
+    std.sys.Fs.sync(fd, .Stable) ?? ()
+    std.sys.Fs.close(move fd) ?? ()
+    let _ = Native.chmod(std.bytes.of_str(path), 0o600)
+}
+
+priv fn enforce_quota(store: Store, label: str) needs { Native, std.sys.Process, std.sys.Fs } fails { Rejected } {
     let total = Native.dir_bytes(std.bytes.of_str(store.root))
     require(total >= 0 && total < 536_870_912, "storage quota exceeded")?
     let ids = history(store, label) catch { _ => fail reject("storage quota exceeded") }
     require(ids.len() <= 400, "client history quota exceeded")?
 }
 
-pub fn revert_to(store: Store, label: str, revision: str, target: str) -> str needs { std.sys.Process, Native } fails { Rejected } {
+pub fn revert_to(store: Store, label: str, revision: str, target: str) -> str needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
     let ids = history(store, label)?
     require(revision == ids[0], "revision conflict")?
     let resolved = resolve_revision(store, label, target)?
@@ -153,11 +254,57 @@ pub fn revert_to(store: Store, label: str, revision: str, target: str) -> str ne
     let msg = "revert to "
     msg.push(resolved)
     let new = commit_files(store.repo, files, .Some(revision.clone()), msg)?
-    git_ok(store.repo, ["update-ref", client_ref(label), new.clone(), revision.clone()])?
+    git_ok(store.repo, ["update-ref", client_head(store, label), new.clone(), revision.clone()])?
+    record_change(store, label, new.clone())?
     encode_apply(new, revision, "unmerged", [])
 }
 
-pub fn diff_revisions(store: Store, label: str, from: str, to: str) -> str needs { std.sys.Process, Native } fails { Rejected } {
+pub fn undo_paths(store: Store, label: str, revision: str, target: str, paths: Vec<str>, confirm: bool) -> str needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
+    let ids = history(store, label)?
+    require(revision == ids[0], "revision conflict")?
+    let resolved = resolve_revision(store, label, target)?
+    require(paths.len() >= 1 && paths.len() <= 24, "invalid request")?
+    let current = snapshot(store.repo, revision)?
+    let prior = snapshot(store.repo, resolved)?
+    let files = current.clone()
+    for path in paths {
+        require(path_ok(path, true), "protected or unknown root")?
+        // Refuse if a later commit than target changed the file, unless the caller confirmed.
+        if file_changed_after(store, label, resolved, revision, path)? && !confirm {
+            fail reject("file conflict")
+        }
+        match file_map_get(prior, path) {
+            .Some(text) => files = put_file(files, path, text),
+            .None => files = drop_file(files, path),
+        }
+    }
+    validate_files(files)?
+    if same_files(files, current) { return encode_apply(revision, revision, "noop", paths) }
+    let msg = "selective undo "
+    msg.push(resolved)
+    let new = commit_files(store.repo, files, .Some(revision.clone()), msg)?
+    git_ok(store.repo, ["update-ref", client_head(store, label), new.clone(), revision.clone()])?
+    record_change(store, label, new.clone())?
+    encode_apply(new, revision, "unmerged", paths)
+}
+
+priv fn file_changed_after(store: Store, label: str, target: str, tip: str, path: str) -> bool needs { std.sys.Process, std.sys.Fs, Native } fails { Rejected } {
+    let ids = history(store, label)?
+    let seen_tip = false
+    for id in ids {
+        if id == tip { seen_tip = true }
+        if !seen_tip { continue }
+        if id == target { return false }
+        let snap = snapshot(store.repo, id)?
+        let parent_files = snapshot(store.repo, target)?
+        let now = file_map_get(snap, path) ?? ""
+        let before = file_map_get(parent_files, path) ?? ""
+        if now != before { return true }
+    }
+    false
+}
+
+pub fn diff_revisions(store: Store, label: str, from: str, to: str, hunks: bool, offset: u64, limit: u64) -> str needs { std.sys.Process, std.sys.Fs, Native } fails { Rejected } {
     let a = resolve_revision(store, label, from)?
     let b = resolve_revision(store, label, to)?
     let left = snapshot(store.repo, a)?
@@ -191,6 +338,29 @@ pub fn diff_revisions(store: Store, label: str, from: str, to: str) -> str needs
             s.push("{\"path\":"); s.push(std.json.encode(f.path)); s.push(",\"action\":\"delete\"}")
         }
     }
-    s.push("]}")
+    s.push("]")
+    if hunks {
+        s.push(",\"hunks\":[")
+        let emitted: u64 = 0
+        let seen: u64 = 0
+        let cap = if limit == 0 || limit > 20 { 20 } else { limit }
+        for f in right {
+            let old = file_map_get(left, f.path) ?? ""
+            if old == f.data { continue }
+            if seen < offset { seen += 1; continue }
+            if emitted >= cap { break }
+            if emitted > 0 { s.push(",") }
+            let unified = diff.format_unified(std.bytes.of_str(old), std.bytes.of_str(f.data), f.path.clone(), f.path.clone(), 3)
+            s.push("{\"path\":")
+            s.push(std.json.encode(f.path))
+            s.push(",\"unified\":")
+            s.push(std.json.encode(unified.to_str() ?? ""))
+            s.push("}")
+            emitted += 1
+            seen += 1
+        }
+        s.push("]")
+    }
+    s.push("}")
     s
 }

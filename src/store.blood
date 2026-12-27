@@ -23,6 +23,35 @@ pub fn client_ref(label: str) -> str {
     r
 }
 
+pub fn named_ref(label: str, branch: str) -> str fails { Rejected } {
+    require(branch.len() >= 1 && branch.len() <= 32, "invalid request")?
+    for c in branch.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        require(ok, "invalid request")?
+    }
+    let r = client_ref(label)
+    r.push("-")
+    r.push(branch)
+    r
+}
+
+pub fn client_head(store: Store, label: str) -> str needs { std.sys.Fs } {
+    let name = "head-"
+    name.push(ascii_label(label))
+    let path = join_path(store.root, name)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 128) catch { _ => return client_ref(label) }
+    let text = data.to_str() ?? client_ref(label)
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { return client_ref(label) }
+    trimmed.clone()
+}
+
+priv fn ancestor_of(repo: str, ancestor: str, tip: str) -> bool needs { std.sys.Process } {
+    let out = git(repo, ["merge-base", "--is-ancestor", ancestor.clone(), tip.clone()], .None) catch { _ => return false }
+    let _ = out
+    true
+}
+
 priv fn ascii_label(label: str) -> str {
     let out = ""
     for c in std.text.chars(label) {
@@ -53,6 +82,7 @@ pub fn open_store(state: str, home: str, init: bool) -> Store needs { std.sys.Fs
         git_ok(repo, ["update-ref", MAIN_REF, oid.clone(), "0000000000000000000000000000000000000000"])?
         git_ok(repo, ["update-ref", client_ref("ClientA"), oid.clone(), "0000000000000000000000000000000000000000"])?
         git_ok(repo, ["update-ref", client_ref("ClientB"), oid.clone(), "0000000000000000000000000000000000000000"])?
+        git_ok(repo, ["update-ref", "refs/heads/approved", oid.clone(), "0000000000000000000000000000000000000000"])?
         git_ok(repo, ["update-ref", "refs/heads/review", oid, "0000000000000000000000000000000000000000"])?
     }
     let repo_stat = std.sys.Fs.lstat(repo) catch { _ => fail reject("missing review repository") }
@@ -170,8 +200,8 @@ priv fn ascii_lower_path(s: str) -> str {
     out
 }
 
-pub fn history(store: Store, label: str) -> Vec<str> needs { std.sys.Process } fails { Rejected } {
-    let ids_text = git(store.repo, ["rev-list", "--first-parent", client_ref(label)], .None)?
+pub fn history(store: Store, label: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
+    let ids_text = git(store.repo, ["rev-list", "--first-parent", client_head(store, label)], .None)?
     let ids = Vec.new<str>()
     for line in ids_text.lines() {
         if line.len() == 0 { continue }
@@ -179,7 +209,7 @@ pub fn history(store: Store, label: str) -> Vec<str> needs { std.sys.Process } f
         ids.push(line.clone())
     }
     require(ids.len() > 0, "invalid history")?
-    require(ids[ids.len() - 1] == store.main, "invalid history")?
+    require(ancestor_of(store.repo, store.main, ids[0]), "invalid history")?
     require(ids.len() <= MAX_HISTORY + 1, "history limit")?
     ids
 }
@@ -354,10 +384,15 @@ priv fn walk_no_symlink(path: str, depth: u64) needs { std.sys.Fs } fails { Reje
     }
 }
 
-pub fn resolve_revision(store: Store, label: str, revision: str) -> str needs { std.sys.Process } fails { Rejected } {
+pub fn resolve_revision(store: Store, label: str, revision: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
     let ids = history(store, label)?
     if revision.len() == 0 { return ids[0].clone() }
     if revision == "main" { return store.main.clone() }
+    if revision == "approved" {
+        let approved = trim_nl(git(store.repo, ["rev-parse", "refs/heads/approved"], .None)?)
+        require(is_hex40(approved), "unknown revision")?
+        return approved
+    }
     for id in ids {
         if id == revision { return id.clone() }
     }

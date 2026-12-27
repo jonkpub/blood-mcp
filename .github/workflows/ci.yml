@@ -24,6 +24,19 @@ jobs:
           blood lint || true
           blood test --all-reaching
           blood build blood_mcp.main -o ./blood-mcp
+      - name: Install Rust for the Iroh adapter
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Iroh adapter unit tests
+        run: |
+          cd iroh-adapter
+          cargo test --locked
+          cargo build --locked
+      - name: Shared STDIO, HTTP, and Iroh end-to-end
+        run: |
+          python3 -m pip install --quiet pyjwt cryptography
+          python3 tests/e2e_transports.py "$PWD" "$PWD/blood-mcp" "$PWD/iroh-adapter/target/debug/blood-mcp-iroh"
       - name: Synthetic init and STDIO smoke
         run: |
           umask 077

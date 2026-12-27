@@ -8,6 +8,8 @@ pub struct OauthClient {
     pub role: str = "member"
     pub disabled: bool = false
     pub scopes: Vec<str> = []
+    pub read_prefixes: Vec<str> = []
+    pub write_prefixes: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -50,6 +52,8 @@ pub struct Principal {
     pub role: str
     pub exp: i64
     pub jti_hash: str
+    pub read_prefixes: Vec<str>
+    pub write_prefixes: Vec<str>
 }
 
 pub struct AuthState {
@@ -165,6 +169,8 @@ pub fn verify_bearer(mut auth: AuthState, state: str, token: str) -> Principal n
         role: client.role,
         exp: claims.exp,
         jti_hash,
+        read_prefixes: client.read_prefixes,
+        write_prefixes: client.write_prefixes,
     }
 }
 
@@ -241,12 +247,14 @@ pub fn local_principal(label: str, allow_write: bool) -> Principal {
         role: if allow_write { "admin" } else { "viewer" },
         exp: 0,
         jti_hash: "",
+        read_prefixes: [],
+        write_prefixes: [],
     }
 }
 
 pub fn tool_allowed(principal: Principal, tool: str) -> bool {
-    let read = tool == "projects" || tool == "read_artifact" || tool == "workspace_list" || tool == "workspace_history" || tool == "workspace_read" || tool == "workspace_search" || tool == "workspace_diff" || tool == "workspace_preview" || tool == "workspace_symbols" || tool == "workspace_callers" || tool == "workspace_diagnostics" || tool == "agent_status" || tool == "agent_guidance_status"
-    let write = tool == "workspace_apply" || tool == "workspace_revert" || tool == "propose"
+    let read = tool == "projects" || tool == "read_artifact" || tool == "workspace_list" || tool == "workspace_history" || tool == "workspace_read" || tool == "workspace_search" || tool == "workspace_diff" || tool == "workspace_preview" || tool == "workspace_symbols" || tool == "workspace_callers" || tool == "workspace_diagnostics" || tool == "agent_status" || tool == "agent_guidance_status" || tool == "workspace_op_status" || tool == "workspace_changes" || tool == "workspace_review_query"
+    let write = tool == "workspace_apply" || tool == "workspace_revert" || tool == "propose" || tool == "workspace_branch"
     let guide = tool == "agent_guidance_submit"
     if read { return has_scope(principal.scopes, "blood.read") }
     if write { return has_scope(principal.scopes, "blood.write") }

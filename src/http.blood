@@ -7,29 +7,221 @@ pub struct HttpConfig {
     pub issuer: str
 }
 
-pub fn serve_http(mut rt: Runtime, cfg: HttpConfig, port: u16) -> u8 needs { std.sys.Stdio, std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
-    let addr = 0x7f000001
-    let listener = std.os.tcp_listen(addr, port, 64) catch {
+pub fn serve_http(mut rt: Runtime, cfg: HttpConfig, port: u16, unix_path: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
         _ => {
             std.sys.Stdio.eprintln("listen failed")
             return 1
         }
     }
-    std.sys.Stdio.eprintln("blood-mcp http 127.0.0.1")
-    let active: u64 = 0
-    while true {
-        if active >= 32 {
-            std.sys.Clock.sleep(std.time.millis(10))
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let unix_raw = if unix_path.len() == 0 { -1 } else {
+        std.sys.Fs.remove(unix_path) ?? ()
+        let listened = std.os.unix_listen_with_mode(unix_path, 64, 0o600) catch {
+            err => {
+                let _ = err
+                std.sys.Net.close_quiet(move listener)
+                std.sys.Stdio.eprintln("unix listen failed")
+                return 1
+            }
         }
-        let conn = std.os.accept(listener) catch { _ => continue }
-        active += 1
-        handle_conn(mut rt, cfg, conn)
-        std.sys.Net.close_quiet(move conn)
-        if active > 0 { active -= 1 }
-        if false { break }
+        std.os.into_raw(move listened)
     }
-    std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("blood-mcp http 127.0.0.1")
+    let poll = std.sys.Poll.open() catch {
+        err => {
+            let _ = err
+            std.sys.Net.close_quiet(move listener)
+            if unix_raw >= 0 {
+                let u = std.os.from_raw(unix_raw)
+                std.sys.Net.close_quiet(move u)
+            }
+            return 1
+        }
+    }
+    let tcp_raw = std.os.into_raw(move listener)
+    std.sys.Poll.register(mut poll, tcp_raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? ()
+    if unix_raw >= 0 {
+        std.sys.Poll.register(mut poll, unix_raw, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) ?? ()
+    }
+    let conns = Map.new<i32, ConnBuf>()
+    let ready = Vec.new<std.sys.PollEvent>()
+    loop {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(200_000_000)) catch { _ => break }
+        for ev in ready {
+            if ev.token.raw == 1 { accept_ready(mut poll, mut conns, tcp_raw, false) }
+            else if ev.token.raw == 2 && unix_raw >= 0 { accept_ready(mut poll, mut conns, unix_raw, true) }
+            else {
+                let fd = (ev.token.raw - 10).to_i32()
+                service_conn(mut rt, cfg, mut poll, mut conns, fd, ev.hangup || ev.error)
+            }
+        }
+        ready.clear()
+    }
     0
+}
+
+struct ConnBuf {
+    data: std.bytes.Bytes
+    unix: bool
+    started: u64
+    authed: bool
+}
+
+priv fn accept_ready(mut poll: std.sys.Poller, mut conns: Map<i32, ConnBuf>, listener: i32, unix: bool) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if conns.len() >= 32 { return }
+    let l = std.os.from_raw(listener)
+    let client = if unix {
+        let accepted = std.os.unix_accept(l) catch {
+            err => {
+                let _ = err
+                let _ = std.os.into_raw(move l)
+                return
+            }
+        }
+        let _ = std.os.into_raw(move l)
+        accepted
+    } else {
+        let accepted = std.sys.Net.accept_nonblocking(l) catch {
+            err => {
+                let _ = err
+                let _ = std.os.into_raw(move l)
+                return
+            }
+        }
+        let _ = std.os.into_raw(move l)
+        accepted
+    }
+    if !unix { std.sys.Net.set_nonblocking(client, true) ?? () }
+    let raw = std.os.into_raw(move client)
+    std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: raw.to_u64() + 10 }, std.sys.Interest.of(.Readable)) ?? ()
+    conns.insert(raw, ConnBuf { data: std.bytes.Bytes.new(), unix, started: std.sys.Clock.now(), authed: false })
+}
+
+priv fn service_conn(mut rt: Runtime, cfg: HttpConfig, mut poll: std.sys.Poller, mut conns: Map<i32, ConnBuf>, fd: i32, dead: bool) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let held = conns.remove(fd)
+    let .Some(conn) = held else { return }
+    if dead || std.sys.Clock.now() - conn.started > 15_000_000_000 {
+        drop_conn(mut poll, fd)
+        return
+    }
+    let sock = std.os.from_raw(fd)
+    let n = std.sys.Net.recv_upto(sock, mut conn.data, 4096) catch { _ => 0 }
+    let raw_fd = std.os.into_raw(move sock)
+    let _ = raw_fd
+    if n == 0 && conn.data.len() == 0 {
+        drop_conn(mut poll, fd)
+        return
+    }
+    if find_headers_end(conn.data) is .Some(end) {
+        let raw_head = conn.data.to_str() ?? ""
+        match parse_http(raw_head) {
+            .Err(code) => {
+                reply_close(fd, code, "text/plain", "bad request", [])
+                drop_conn(mut poll, fd)
+                return
+            }
+            .Ok(req) => {
+                if !conn.authed {
+                    let early = gate_request(mut rt, cfg, req, conn.unix, fd)
+                    if early != 0 {
+                        drop_conn(mut poll, fd)
+                        return
+                    }
+                    conn.authed = true
+                }
+                let length = content_length(req) catch { _ => 0 }
+                if length > MAX_HTTP_BODY {
+                    reply_close(fd, 413, "text/plain", "too large", [])
+                    drop_conn(mut poll, fd)
+                    return
+                }
+                if conn.data.len() >= end + length {
+                    let sock2 = std.os.from_raw(fd)
+                    route(mut rt, cfg, sock2, req, conn.data, conn.unix)
+                    let _ = std.os.into_raw(move sock2)
+                    drop_conn(mut poll, fd)
+                    return
+                }
+            }
+        }
+    }
+    conns.insert(fd, conn)
+}
+
+priv fn gate_request(mut rt: Runtime, cfg: HttpConfig, req: HttpReq, unix: bool, fd: i32) -> u16 needs { std.sys.Fs, std.sys.Clock, Native, std.os.Libc } {
+    let host = header(req, "host") ?? ""
+    if !unix && host != cfg.host {
+        reply_close(fd, 421, "text/plain", "misdirected", [])
+        return 421
+    }
+    if header(req, "origin") is .Some(origin) {
+        if origin != cfg.origin {
+            reply_close(fd, 403, "text/plain", "forbidden", [])
+            return 403
+        }
+    }
+    if req.path == "/.well-known/oauth-protected-resource/mcp" && req.method == "GET" { return 0 }
+    if req.path != "/mcp" || req.method != "POST" { return 0 }
+    let authz = header(req, "authorization") ?? ""
+    if !authz.starts_with("Bearer ") {
+        audit_auth_denied(mut rt.audit, rt.store)
+        reply_close(fd, 401, "application/json", "{\"error\":\"unauthorized\"}", [("www-authenticate", challenge(cfg))])
+        return 401
+    }
+    let token = authz[7..authz.len()]
+    let principal = verify_bearer(mut rt.auth, rt.store.root, token) catch {
+        _ => {
+            audit_auth_denied(mut rt.audit, rt.store)
+            reply_close(fd, 401, "application/json", "{\"error\":\"unauthorized\"}", [("www-authenticate", challenge(cfg))])
+            return 401
+        }
+    }
+    if unix {
+        let sock = std.os.from_raw(fd)
+        let peer = std.os.unix_peer(sock) catch { _ => {
+            let _ = std.os.into_raw(move sock)
+            reply_close(fd, 403, "text/plain", "forbidden", [])
+            return 403
+        } }
+        let uid = std.os.UnixPeer.uid(peer)
+        let _ = std.os.into_raw(move sock)
+        let me = std.os.current_euid() ?? 0
+        if uid != me {
+            reply_close(fd, 403, "text/plain", "forbidden", [])
+            return 403
+        }
+        if header(req, "x-blood-iroh-peer") is .Some(peer_id) {
+            if !peer_bound(rt.store.root, peer_id, principal.identity.client_id) {
+                reply_close(fd, 403, "text/plain", "forbidden", [])
+                return 403
+            }
+            rt.peer = peer_id
+            rt.transport = "iroh"
+        }
+    }
+    rt.principal = principal
+    rt.http = true
+    0
+}
+
+priv fn peer_bound(state: str, peer: str, client_id: str) -> bool needs { std.sys.Fs, Native } {
+    let path = join_path(state, "peers.json")
+    let raw = read_private(path, 16_384) catch { _ => return false }
+    let text = raw.to_str() ?? ""
+    text.contains(peer) && text.contains(client_id)
+}
+
+priv fn reply_close(fd: i32, status: u16, ctype: str, body: str, extra: [(str, str)]) needs { std.os.Libc } {
+    let conn = std.os.from_raw(fd)
+    write_http(conn, status, ctype, body, extra)
+    let _ = std.os.into_raw(move conn)
+}
+
+priv fn drop_conn(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    let conn = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move conn)
 }
 
 priv fn handle_conn(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
@@ -78,7 +270,7 @@ priv fn handle_conn(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd) needs { s
                         write_http(conn, 400, "text/plain", "bad request", [])
                         return
                     }
-                    route(mut rt, cfg, conn, req, buf)
+                    route(mut rt, cfg, conn, req, buf, false)
                     return
                 }
             }
@@ -161,18 +353,8 @@ priv fn header(req: HttpReq, name: str) -> Option<str> {
     .None
 }
 
-priv fn route(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd, req: HttpReq, raw: std.bytes.Bytes) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
-    let host = header(req, "host") ?? ""
-    if host != cfg.host {
-        write_http(conn, 421, "text/plain", "misdirected", [])
-        return
-    }
-    if header(req, "origin") is .Some(origin) {
-        if origin != cfg.origin {
-            write_http(conn, 403, "text/plain", "forbidden", [])
-            return
-        }
-    }
+priv fn route(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd, req: HttpReq, raw: std.bytes.Bytes, unix: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let _ = unix
     if req.path == "/.well-known/oauth-protected-resource/mcp" && req.method == "GET" {
         let body = "{\"resource\":"
         body.push(std.json.encode(cfg.resource))
@@ -186,22 +368,6 @@ priv fn route(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd, req: HttpReq, r
         write_http(conn, 404, "text/plain", "not found", [])
         return
     }
-    let authz = header(req, "authorization") ?? ""
-    if !authz.starts_with("Bearer ") {
-        audit_auth_denied(mut rt.audit, rt.store)
-        write_http(conn, 401, "application/json", "{\"error\":\"unauthorized\"}", [("www-authenticate", challenge(cfg))])
-        return
-    }
-    let token = authz[7..authz.len()]
-    let principal = verify_bearer(mut rt.auth, rt.store.root, token) catch {
-        _ => {
-            audit_auth_denied(mut rt.audit, rt.store)
-            write_http(conn, 401, "application/json", "{\"error\":\"unauthorized\"}", [("www-authenticate", challenge(cfg))])
-            return
-        }
-    }
-    rt.principal = principal
-    rt.http = true
     let body = raw.to_str() ?? ""
     if req.body_at > body.len() {
         write_http(conn, 400, "text/plain", "bad request", [])
@@ -224,7 +390,7 @@ priv fn challenge(cfg: HttpConfig) -> str {
 }
 
 pub fn handle_rpc(mut rt: Runtime, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
-    let session_catalog = catalog() catch { _ => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}" }
+    let session_catalog = catalog_for(rt.principal) catch { _ => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}" }
     let config = mcp.Session.Config.new("Blood Review", "3.0.0")
     config.max_message_bytes = MAX_STDIO_LINE
     let session = mcp.Session.new(config, session_catalog) catch { _ => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}" }
@@ -244,11 +410,11 @@ pub fn handle_rpc(mut rt: Runtime, payload: str) -> str needs { std.sys.Fs, std.
             .CallTool(call) => {
                 let result = dispatch_tool(mut rt, call.name, call.arguments_raw) catch {
                     err => {
-                        let _ = session.reply_tool(call.id, mcp.Tool.Result.error(err.message))
+                        let _ = session.reply_tool(call.id, mcp.Tool.Result.error(error_json(err)))
                         return session.take_outbound()[0].bytes.to_str() ?? "{}"
                     }
                 }
-                let _ = session.reply_tool(call.id, tool_result(result))
+                let _ = session.reply_tool(call.id, tool_ok(result))
             }
             .ReadResource(request) => {
                 let body = read_resource(rt, request.uri) catch { _ => "{\"error\":\"not found\"}" }
@@ -265,11 +431,8 @@ pub fn handle_rpc(mut rt: Runtime, payload: str) -> str needs { std.sys.Fs, std.
     out[0].bytes.to_str() ?? "{}"
 }
 
-priv fn tool_result(json: str) -> mcp.Tool.Result {
-    mcp.Tool.Result.text(json.clone())
-}
 
-priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource> needs { std.sys.Process, Native } {
+priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource> needs { std.sys.Process, std.sys.Fs, Native } {
     let _ = cursor
     let items = Vec.new<mcp.Resource>()
     let ids = history(rt.store, rt.principal.identity.label) catch { _ => [] }
@@ -284,7 +447,15 @@ priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource
     mcp.Page { items, next_cursor: .None }
 }
 
-priv fn read_resource(rt: Runtime, uri: str) -> str needs { std.sys.Process, Native } fails { Rejected } {
+priv fn read_resource(rt: Runtime, uri: str) -> str needs { std.sys.Process, std.sys.Fs, Native } fails { Rejected } {
+    if uri.starts_with("blood://workspace-revision/") {
+        let rest = uri[27..uri.len()]
+        let slash = rest.find("/") catch { _ => fail reject("not found") }
+        let rev = resolve_revision(rt.store, rt.principal.identity.label, rest[0..slash].clone())?
+        let path = rest[slash + 1..rest.len()].clone()
+        let files = snapshot(rt.store.repo, rev)?
+        return file_map_get(files, path) ?? fail reject("not found")
+    }
     require(uri.starts_with("blood://workspace/"), "not found")?
     let path = uri[18..uri.len()]
     let ids = history(rt.store, rt.principal.identity.label)?

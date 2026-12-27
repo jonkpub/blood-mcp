@@ -3,10 +3,15 @@ namespace blood_mcp
 @derive(Eq, Show)
 pub struct Rejected {
     pub message: str
+    pub code: str
 }
 
 pub fn reject(message: str) -> Rejected {
-    Rejected { message: message.clone() }
+    Rejected { message: message.clone(), code: code_for(message) }
+}
+
+pub fn reject_code(code: str, message: str) -> Rejected {
+    Rejected { message: message.clone(), code: code.clone() }
 }
 
 pub fn require(ok: bool, message: str) fails { Rejected } {
@@ -15,4 +20,37 @@ pub fn require(ok: bool, message: str) fails { Rejected } {
 
 pub fn require_ok(ok: bool) fails { Rejected } {
     require(ok, "invalid request")?
+}
+
+priv fn code_for(message: str) -> str {
+    if message == "revision conflict" { return "revision_conflict" }
+    if message == "file conflict" { return "file_conflict" }
+    if message == "storage quota exceeded" || message == "client history quota exceeded" || message == "proposal queue full" || message == "queue full; owner maintenance required" { return "quota_exceeded" }
+    if message == "busy" { return "busy" }
+    if message == "permission denied" || message == "unauthorized" { return "permission_denied" }
+    if message == "idempotency conflict" { return "idempotency_conflict" }
+    if message == "unknown revision" { return "unknown_revision" }
+    if message == "stale revision requires reapproval" { return "stale_revision" }
+    if message == "guidance conflict" { return "guidance_conflict" }
+    "invalid_request"
+}
+
+pub fn error_json(err: Rejected) -> str {
+    let s = "{\"code\":"
+    s.push(std.json.encode(err.code))
+    s.push(",\"message\":")
+    s.push(std.json.encode(err.message))
+    s.push(",\"hint\":")
+    s.push(std.json.encode(hint_for(err.code)))
+    s.push("}")
+    s
+}
+
+priv fn hint_for(code: str) -> str {
+    if code == "revision_conflict" { return "Reload workspace_list and retry against the current tip." }
+    if code == "file_conflict" { return "Re-read the file hash and retry the edit." }
+    if code == "busy" { return "Retry after the workspace lock is released." }
+    if code == "quota_exceeded" { return "Ask the owner to archive or garbage-collect state." }
+    if code == "idempotency_conflict" { return "Reuse the original request body or choose a new key." }
+    ""
 }

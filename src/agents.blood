@@ -72,12 +72,12 @@ struct SeedParam {
     stamp: i64
 }
 
-pub fn guidance_submit(inbox: Inbox, store: Store, actor: str, label: str, alias: str, revision: str, message: str, key: str) -> str needs { Native, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Rejected } {
+pub fn guidance_submit(inbox: Inbox, store: Store, cache: PolicyCache, actor: str, label: str, alias: str, revision: str, message: str, key: str) -> str needs { Native, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Rejected } {
     require(alias == "research-agent" || alias == "implementation-agent" || alias == "review-agent", "invalid target or revision/key")?
     require(is_hex40(revision), "invalid target or revision/key")?
     require(key.len() >= 16 && key.len() <= 64, "invalid target or revision/key")?
     require(!has_forbidden_text(message) && message.len() > 0 && message.len() <= MAX_GUIDANCE, "invalid bounded text")?
-    policy_allow(message)?
+    policy_allow(cache, message)?
     let ids = history(store, label)?
     let known = false
     for id in ids { if id == revision { known = true } }
@@ -189,7 +189,7 @@ struct GuideState {
     label: str
 }
 
-pub fn coordinator_transition(inbox: Inbox, store: Store, ident: str, expected: i64, state: str, outcome: str, reapprove: bool) -> str needs { Native, std.sys.Process, std.sys.Clock } fails { Rejected } {
+pub fn coordinator_transition(inbox: Inbox, store: Store, ident: str, expected: i64, state: str, outcome: str, reapprove: bool) -> str needs { Native, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Rejected } {
     require(is_hex64(ident), "invalid request")?
     require(!has_forbidden_text(outcome), "invalid bounded text")?
     let rows = sqlite_query(inbox.db, "SELECT state,updated,revision,label FROM guidance WHERE id=?", encode_one(ident.clone()))?

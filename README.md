@@ -53,7 +53,9 @@ Owner coordinator (JSON on stdin):
 
 Accepted guidance may be rejected or cancelled. If the reviewed revision is stale, pass `"reapprove": true` after an explicit owner review.
 
-Owner maintenance: `./blood-mcp archive STATE` and `./blood-mcp gc STATE`.
+Owner maintenance: `./blood-mcp archive STATE`, `./blood-mcp gc STATE`, `./blood-mcp backup STATE`, `./blood-mcp restore STATE [BACKUP]`, `./blood-mcp audit-verify STATE`, `./blood-mcp merge-preview STATE ClientA`, and `./blood-mcp merge-approve STATE ClientA`.
+
+Set `BLOOD_MCP_UNIX` to a private socket path to expose the same authenticated HTTP protocol to the Iroh adapter. On that socket the backend checks OS peer credentials and the `X-Blood-Iroh-Peer` binding in `peers.json`.
 
 ## Authenticated remote MCP
 

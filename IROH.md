@@ -17,7 +17,7 @@ Borrow short-lived, single-use pairing from Deadbolt/Browse-style enrollment:
 5. Revoking the peer, the OAuth client, or a token **closes active Iroh connections** for that peer. Do not wait for idle timeout.
 6. No 0-RTT mutations. Handshake must complete before any request is parsed.
 
-The existing `iroh-adapter/` Rust candidate remains a source-only add-on. Update it to the Blood HTTP server (`./blood-mcp http`) and to tear down connections when `disabled.txt` or the peer allowlist changes. Design and local synthetic tests only; no live endpoints or credentials belong in this repository.
+The Rust adapter speaks MCP `2026-07-28` plus the handshake versions, reuses one Iroh connection, caps each peer at two connections, pairs with a single-use ticket, and forwards to the Blood backend over `BLOOD_MCP_UNIX`. Removing a peer from `peers.json` closes that peer's active connections. `blood-mcp-iroh broker` renews the access-token file from a pinned token URL. Local synthetic tests only; no live endpoints or credentials belong in this repository.
 
 ## Suggested acceptance
 

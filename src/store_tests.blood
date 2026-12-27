@@ -19,6 +19,8 @@ test "read-only tokens cannot apply edits" {
         role: "viewer",
         exp: 0,
         jti_hash: "",
+        read_prefixes: [],
+        write_prefixes: [],
     }
     assert tool_allowed(viewer, "workspace_list")
     assert !tool_allowed(viewer, "workspace_apply")
@@ -32,6 +34,8 @@ test "guidance scope is independent of write" {
         role: "member",
         exp: 0,
         jti_hash: "",
+        read_prefixes: [],
+        write_prefixes: [],
     }
     assert tool_allowed(guide, "agent_guidance_submit")
     assert tool_allowed(guide, "agent_guidance_status")

@@ -1,26 +1,41 @@
 namespace blood_mcp
 
-pub fn policy_allow(text: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+pub struct PolicyCache {
+    pub sanitize: Option<ps.Compiled>
+    pub review: Option<ps.Compiled>
+}
+
+pub fn policy_cache_load(home: str) -> PolicyCache needs { std.sys.Fs } {
+    PolicyCache {
+        sanitize: compile_policy(join_path(home, "policy/sanitize.js"), "sanitize.js"),
+        review: compile_policy(join_path(home, "policy/review.js"), "review.js"),
+    }
+}
+
+priv fn compile_policy(path: str, name: str) -> Option<ps.Compiled> needs { std.sys.Fs } {
+    let src = std.sys.Fs.read_text_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    match ps.compile_script(ps.Script { name: name.clone(), code: src }, false, .Some(65_536)) {
+        .Ok(compiled) => .Some(compiled),
+        .Err(_) => .None,
+    }
+}
+
+pub fn policy_allow(cache: PolicyCache, text: str) -> bool needs { std.sys.Clock } fails { Rejected } {
     require(!has_forbidden_text(text), "invalid bounded text")?
-    let home = policy_home()
-    let src = std.sys.Fs.read_text_os(std.path.OsPath.from_str(join_path(home, "policy/sanitize.js"))) catch { _ => fail reject("policy unavailable") }
-    let script = src.replace("TEXT", std.json.encode(text)).replace("LIMIT", "1600")
-    run_policy(script)?
-}
-
-priv fn policy_home() -> str needs { std.sys.Fs } {
-    let _ = std.sys.Fs.lstat("policy/sanitize.js") catch { _ => return "." }
-    return "."
-    "."
-}
-
-priv fn run_policy(code: str) -> bool needs { std.sys.Clock } fails { Rejected } {
+    let compiled = cache.sanitize ?? fail reject("policy unavailable")
     provide { ps.NoHost, ps.InternalSecrets } {
         let spec = ps.run_spec_default()
         spec.limits.timeout_ms = .Some(500)
         spec.limits.max_steps = .Some(200_000)
         spec.limits.max_source_bytes = .Some(65_536)
-        let out = ps.run_pure(spec, ps.Script { name: "sanitize.js", code: code.clone() })
+        spec.limits.max_heap_bytes = .Some(8_388_608)
+        spec.limits.max_output_bytes = .Some(65_536)
+        spec.limits.max_result_bytes = .Some(16_384)
+        spec.globals = [
+            ps.Global.Value { name: "TEXT", value: ps.str(text) },
+            ps.Global.Value { name: "LIMIT", value: ps.num(1600.0) },
+        ]
+        let out = ps.run_pure_compiled(spec, compiled)
         match out.result {
             .Done(value) => policy_ok(value)?
             .Failed(_) => fail reject("invalid bounded text")
@@ -48,26 +63,34 @@ priv fn policy_ok(value: ps.Value) -> bool fails { Rejected } {
     }
 }
 
-pub fn review_symbols(path: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
-    run_review("symbols", path, "", text)?
+pub fn review_symbols(cache: PolicyCache, path: str, text: str) -> str needs { std.sys.Clock } fails { Rejected } {
+    run_review(cache, "symbols", path, "", text)?
 }
 
-pub fn review_callers(name: str, path: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
-    run_review("callers", path, name, text)?
+pub fn review_callers(cache: PolicyCache, name: str, path: str, text: str) -> str needs { std.sys.Clock } fails { Rejected } {
+    run_review(cache, "callers", path, name, text)?
 }
 
-pub fn review_lint(path: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
-    run_review("lint", path, "", text)?
+pub fn review_lint(cache: PolicyCache, path: str, text: str) -> str needs { std.sys.Clock } fails { Rejected } {
+    run_review(cache, "lint", path, "", text)?
 }
 
-priv fn run_review(mode: str, path: str, name: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
-    let src = std.sys.Fs.read_text_os(std.path.OsPath.from_str("policy/review.js")) catch { _ => fail reject("policy unavailable") }
-    let code = src.replace("MODE", std.json.encode(mode)).replace("PATH", std.json.encode(path)).replace("NAME", std.json.encode(name)).replace("TEXT", std.json.encode(text))
+priv fn run_review(cache: PolicyCache, mode: str, path: str, name: str, text: str) -> str needs { std.sys.Clock } fails { Rejected } {
+    let compiled = cache.review ?? fail reject("policy unavailable")
     provide { ps.NoHost, ps.InternalSecrets } {
         let spec = ps.run_spec_default()
         spec.limits.timeout_ms = .Some(800)
         spec.limits.max_steps = .Some(400_000)
-        let out = ps.run_pure(spec, ps.Script { name: "review.js", code })
+        spec.limits.max_heap_bytes = .Some(16_777_216)
+        spec.limits.max_output_bytes = .Some(131_072)
+        spec.limits.max_result_bytes = .Some(65_536)
+        spec.globals = [
+            ps.Global.Value { name: "MODE", value: ps.str(mode) },
+            ps.Global.Value { name: "PATH", value: ps.str(path) },
+            ps.Global.Value { name: "NAME", value: ps.str(name) },
+            ps.Global.Value { name: "TEXT", value: ps.str(text) },
+        ]
+        let out = ps.run_pure_compiled(spec, compiled)
         match out.result {
             .Done(value) => value_json(value)?
             .Failed(_) => fail reject("review unavailable")
@@ -75,7 +98,7 @@ priv fn run_review(mode: str, path: str, name: str, text: str) -> str needs { st
     }
 }
 
-priv fn value_json(value: ps.Value) -> str fails { Rejected } {
+pub fn value_json(value: ps.Value) -> str fails { Rejected } {
     match value {
         .Object { keys, values } => {
             let s = "{"
@@ -101,6 +124,7 @@ priv fn value_json(value: ps.Value) -> str fails { Rejected } {
         .Bool { value } => if value { "true" } else { "false" }
         .Number { value } => std.json.encode(value)
         .Null => "null"
+        .Labeled { value, .. } => value_json(value)?
         _ => "null"
     }
 }
