@@ -30,6 +30,7 @@ Initialize a fresh private state directory, mode 0700, owned only by the service
     umask 077
     python server.py init /path/to/new-private-state
     python server.py stdio /path/to/new-private-state --client ClientA
+    # Explicit trusted owner-only local write enablement: add --allow-write.
 
 The `--client` label is a local queue namespace, not authentication. Do not give an AI process arbitrary command/file permissions as the same Unix identity that owns this state if you require independent owner control. Host private state/coordinator under an isolated identity or on a separate owner host.
 
@@ -49,12 +50,12 @@ Keep the server bound to loopback. Configure TLS and network controls on an exis
       "issuer":"https://issuer.example.invalid/",
       "resource":"https://project.example.invalid/mcp",
       "clients":[
-        {"label":"ClientA","subject":"<immutable-subject>","client_id":"<registered-client-a>"},
-        {"label":"ClientB","subject":"<immutable-subject>","client_id":"<registered-client-b>"}
+        {"label":"ClientA","subject":"<immutable-subject>","client_id":"<registered-client-a>","scopes":["blood.read","blood.write"]},
+        {"label":"ClientB","subject":"<immutable-subject>","client_id":"<registered-client-b>","scopes":["blood.read"]}
       ]
     }
 
-The private state directory needs oauth.json, the issuer's RSA public key in public.pem, and revoked.txt (initially empty; contains hashes of revoked token JTIs). The actual authorization server must issue signed RS256 access tokens with typ at+jwt, exact issuer and resource URI audience, sub, client_id, exp, iat, jti, and scope containing precisely blood.read blood.write. The issuing private signing key must remain entirely outside the service/repository. A missing, mismatched, expired, revoked or wrong-audience token fails authentication. Each client should have an independent registration and revocable tokens. Use the trusted OAuth flow and vault facilities of the intended client, not a plaintext token in model conversation. Do not disable token checks to make a connection work.
+The private state directory needs oauth.json, the issuer's RSA public key in public.pem, and revoked.txt (initially empty; contains hashes of revoked token JTIs). The actual authorization server must issue signed RS256 access tokens with typ at+jwt, exact issuer and resource URI audience, sub, client_id, exp, iat, jti, and scope containing blood.read and optionally blood.write, with no unknown/duplicate scopes, within the per-client configured ceiling. The issuing private signing key must remain entirely outside the service/repository. A missing, mismatched, expired, revoked or wrong-audience token fails authentication. Each client should have an independent registration and revocable tokens. Use the trusted OAuth flow and vault facilities of the intended client, not a plaintext token in model conversation. Do not disable token checks to make a connection work.
 
     python server.py http /path/to/new-private-state --port 8716
 
@@ -64,3 +65,17 @@ HTTPS reverse proxy must preserve the exact configured Host. Bind proxy listener
 Bridge implementation and synthetic fixtures were generated for this project. No third-party implementation code or actual model/project source is vendored. Dependencies in requirements.txt are installed separately under their respective licenses. Public visibility alone does not grant a license to reuse this code; the repository owner may explicitly choose licensing terms. All bundled data are synthetic. The source publication candidate contains no private infrastructure configuration or test logs.
 
 See [Iroh transport proposal](IROH.md) for the private transport architecture and validation plan.
+
+## Scope and rotation hardening
+
+Both local stdio and absent per-client OAuth scopes now default to read-only. HTTP authentication requires the exact project audience and blood.read. The owner must explicitly list each client permission in oauth.json. The token must contain blood.read and may additionally contain blood.write only when that client's configured ceiling allows it. Unknown scopes, wildcards, duplicates, write-only scopes and scope escalation are rejected. A valid read-only client can see all 11 tool descriptions, but invocation of workspace_apply, propose, or agent_guidance_submit requires blood.write and rejects before activity or project mutation. No wildcard matching. Client identity and queue visibility remain distinct. Logs record only hashed actor, tool name and denied status for scope denials.
+
+Migration: stop the existing server, back up private state, install the new server.py in an isolated reviewed copy, inspect existing private oauth.json without copying it into this repository. Add explicit scopes arrays to every intended client before restart. Existing clients without arrays become read-only; legacy single-client configuration also defaults read-only. If write is intended, convert to explicit clients list above. The issuer must also issue the matching scopes (server does not elevate them). For local trusted stdio, --allow-write is an explicit operator flag; it is not authentication and cannot secure an otherwise unrestricted same-OS-user agent. Preserve existing Git state, never reinitialize it. Restart to apply changed client ceiling. Test read-only and write client scope separately using synthetic state before private deployment.
+
+The Iroh client needs a real 15-minute-or-shorter access token from the existing OAuth issuer. It reloads the owner-protected token file every request, so rotation works without restarting the STDIO session. Use a provider-supported OAuth client or vault integration, with authorization code+PKCE and the provider's permitted refresh token flow for user-delegated authorization, or an explicitly authorized confidential client-credentials flow if your existing issuer supports the exact resource audience/subject and scopes. A client-credentials grant acts under the application's identity, not an impersonated end user. Configure the same immutable subject on the project server. Never turn a user session or arbitrary provider token into a project token.
+
+No OAuth refresh implementation or token endpoint is invented here. The external owner-approved issuer helper must keep its client secret, refresh token or private key in a dedicated protected vault/process outside the model-readable workspace. Its issuer/token endpoint, resource/audience, client ID, granted scopes and TLS trust are operator configuration, never model-controlled inputs. Follow issuer-specific supported discovery, client auth, rotation and revocation. Prefer sender-constrained credentials if compatible; the current MCP resource server verifies a JWT bearer over Iroh and does not implement DPoP/mTLS token binding. Do not claim the endpoint ID alone binds the JWT sender. Use the least privilege scopes, rotate before expiry (e.g. shortly before the issuer's expiry), and revoke old token/refresh grants when needed. The adapter does not silently retry writes and a failed request is not automatically replayed after renewal.
+
+Rotation proof: the test gave a stand-in synthetic issuer's 15-second test token to the Iroh STDIO client (not a real credential). The same process accepted requests before expiry, rejected after expiry, then accepted subsequent requests after an owner-local atomic token file replacement. Actual provider or remote relay renewal is unverified. See [iroh-adapter/README.md](iroh-adapter/README.md) for safe file replacement procedure and commands.
+
+Official references: https://datatracker.ietf.org/doc/html/rfc9700 ; https://datatracker.ietf.org/doc/html/rfc6749 ; https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization ; https://developers.google.com/connected-apps/mcp/oauth .

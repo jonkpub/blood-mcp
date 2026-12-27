@@ -17,7 +17,7 @@ async def test(root):
     def cmd(mode):return [sys.executable,'-B',str(HERE/'server.py'),mode,str(root)]
     main=subprocess.check_output(cmd('init'),text=True).strip()
     path='experiments/review.blood'
-    async with stdio_client(StdioServerParameters(command=sys.executable,args=cmd('stdio')[1:],env={'PYTHONPATH':os.getenv('PYTHONPATH','')})) as streams, ClientSession(*streams) as s:
+    async with stdio_client(StdioServerParameters(command=sys.executable,args=cmd('stdio')[1:]+['--allow-write'],env={'PYTHONPATH':os.getenv('PYTHONPATH','')})) as streams, ClientSession(*streams) as s:
         await s.initialize()
         assert len((await s.list_tools()).tools)==11
         a=(await invoke(s,'projects'))['artifacts'][0]
@@ -53,7 +53,7 @@ async def test(root):
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         assert sum(bool(x) for x in pool.map(race,[1,2]))==1
     print('PASS 17 atomic rollbacks, CAS race between independent handles, restart and no execution')
-    cfg=dict(resource='https://project.example.invalid/mcp',issuer='https://issuer.example.invalid/',client_id='test-client',subject='test-user')
+    cfg=dict(resource='https://project.example.invalid/mcp',issuer='https://issuer.example.invalid/',client_id='test-client',subject='test-user',clients=[dict(label='ClientA',client_id='test-client',subject='test-user',scopes=['blood.read','blood.write'])])
     (root/'oauth.json').write_text(json.dumps(cfg))
     key=rsa.generate_private_key(65537,2048)
     (root/'public.pem').write_bytes(key.public_key().public_bytes(ser.Encoding.PEM,ser.PublicFormat.SubjectPublicKeyInfo))
@@ -77,7 +77,7 @@ async def test(root):
             assert r.status_code==401 and meta in r.headers['www-authenticate']
             metadata=(await h.get(url+meta)).json()
             assert metadata['resource']==cfg['resource'] and metadata['authorization_servers']==[cfg['issuer']]
-            for token in ['Bearer malformed',signed(sub='x'),signed(client_id='x'),signed(scope='blood.read'),signed(aud='x'),signed(iss='x'),signed(exp=now-1),signed(exp=now+9999)]:
+            for token in ['Bearer malformed',signed(sub='x'),signed(client_id='x'),signed(scope='blood.write'),signed(aud='x'),signed(iss='x'),signed(exp=now-1),signed(exp=now+9999)]:
                 assert (await h.post(url+'/mcp',headers={'Authorization':token})).status_code==401
             h.headers['Authorization']=signed()
             assert (await h.post(url+'/mcp',headers={'Origin':'https://wrong.invalid'},json={})).status_code==403

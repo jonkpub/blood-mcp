@@ -17,7 +17,7 @@ async def test(root):
         assert r.returncode==0,r.stderr
         return json.loads(r.stdout)
     coord(action='publish',alias='implementation-agent',status='working',revision=main,summary='Synthetic syntax review underway.',result='No new aggregate result.')
-    async with stdio_client(StdioServerParameters(command=sys.executable,args=cmd('stdio')[1:],env={'PYTHONPATH':os.getenv('PYTHONPATH','')})) as streams, ClientSession(*streams) as s:
+    async with stdio_client(StdioServerParameters(command=sys.executable,args=cmd('stdio')[1:]+['--allow-write'],env={'PYTHONPATH':os.getenv('PYTHONPATH','')})) as streams, ClientSession(*streams) as s:
         await s.initialize()
         names={x.name for x in (await s.list_tools()).tools}
         assert {'agent_status','agent_guidance_submit','agent_guidance_status'}<=names
@@ -39,7 +39,7 @@ async def test(root):
     assert fail.returncode!=0
     dispatched=coord(action='transition',id=first['id'],expected_stamp=accept['updated'],state='dispatched',outcome='Synthetic receipt recorded.')
     assert dispatched['state']=='dispatched'
-    async with stdio_client(StdioServerParameters(command=sys.executable,args=cmd('stdio','--client','ClientB')[1:],env={'PYTHONPATH':os.getenv('PYTHONPATH','')})) as streams, ClientSession(*streams) as s:
+    async with stdio_client(StdioServerParameters(command=sys.executable,args=cmd('stdio','--client','ClientB','--allow-write')[1:],env={'PYTHONPATH':os.getenv('PYTHONPATH','')})) as streams, ClientSession(*streams) as s:
         await s.initialize()
         assert (await invoke(s,'agent_guidance_status'))['guidance']==[]
         second=await invoke(s,'agent_guidance_submit',**req)
@@ -47,7 +47,7 @@ async def test(root):
         assert len((await invoke(s,'agent_guidance_status'))['guidance'])==1
     assert len(coord(action='queue')['guidance'])==2
     print('PASS project aliases only, local publication/receipt, reviewed-only dispatch, stale CAS, rejected scope and bounded content, idempotent retries, independent stdio queue ownership, durable inbox')
-    cfg=dict(resource='https://project.example.invalid/mcp',issuer='https://issuer.example.invalid/',clients=[dict(label='ClientA',client_id='review-test',subject='user-test'),dict(label='ClientB',client_id='client-b-test',subject='user-test')])
+    cfg=dict(resource='https://project.example.invalid/mcp',issuer='https://issuer.example.invalid/',clients=[dict(label='ClientA',client_id='review-test',subject='user-test',scopes=['blood.read','blood.write']),dict(label='ClientB',client_id='client-b-test',subject='user-test',scopes=['blood.read','blood.write'])])
     (root/'oauth.json').write_text(json.dumps(cfg));key=rsa.generate_private_key(65537,2048)
     (root/'public.pem').write_bytes(key.public_key().public_bytes(ser.Encoding.PEM,ser.PublicFormat.SubjectPublicKeyInfo))
     now=int(time.time())
