@@ -55,7 +55,10 @@ jobs:
           assert "result" in init
           p.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"})+"\n"); p.stdin.flush()
           tools = rpc({"jsonrpc":"2.0","id":2,"method":"tools/list"})
-          assert len(tools["result"]["tools"]) >= 17
+          names = [t["name"] for t in tools["result"]["tools"]]
+          assert "workspace_list" in names
+          assert "workspace_apply" not in names
+          assert len(names) >= 16
           listed = rpc({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{"revision":"main"}}})
           assert "baseline/placeholder.md" in listed["result"]["content"][0]["text"]
           p.kill()
