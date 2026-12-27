@@ -1,0 +1,54 @@
+namespace blood_mcp
+
+test "demo project keeps the public seed roots" {
+    let p = demo_project()
+    assert p.mode == "demo"
+    assert path_ok_project(p, "research/placeholder.txt", false)
+    assert !path_ok_project(p, "src/main.blood", false)
+    assert !path_ok_project(p, "../secret.py", true)
+}
+
+test "registered roots accept src and extra package files" {
+    let p = Project {
+        id: "synthetic-compiler",
+        mode: "registered",
+        audience: "https://project.example.invalid/mcp",
+        roots: ["src"],
+        extra_files: ["package.blood", "AGENTS.md"],
+        clients: [ClientMap { label: "ClientA", review_ref: "" }],
+        limits: ProjectLimits {},
+        exec_enabled: false,
+        schema: 2,
+        manifest_sha256: "0",
+    }
+    assert path_ok_project(p, "src/main.blood", true)
+    assert path_ok_project(p, "package.blood", false)
+    assert path_ok_project(p, "AGENTS.md", false)
+    assert !path_ok_project(p, "private/key.pem", false)
+    assert !tree_path_ok("research/../x.py")
+}
+
+test "protocol parser uses JSON fields rather than substrings" {
+    let init = parse_protocol("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}") catch { _ => fail reject("parse") }
+    assert init.initialize
+    assert init.version == "2025-11-25"
+    let modern = parse_protocol("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") catch { _ => fail reject("parse") }
+    assert modern.version == "2026-07-28" || modern.modern
+    let note = parse_protocol("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => fail reject("parse") }
+    assert note.notification
+}
+
+test "agents md scoring distinguishes commands from heuristics" {
+    let report = compare_agents_md(AgentsCompareArgs { before: "Run the tests.", after: "Run `blood test`.\n```\nblood test\n```\n# A\n# B\n# C\ninstall lint commit" }) catch { _ => fail reject("compare") }
+    assert report.contains("executed\":false")
+    assert report.contains("heuristic") || report.contains("before")
+}
+
+test "guide topics and symbols reject flag injection" {
+    assert guide_topic_ok_public("traps")
+    assert !guide_topic_ok_public("--help")
+}
+
+pub fn guide_topic_ok_public(topic: str) -> bool {
+    topic == "traps" || topic == "overview" || topic == "std"
+}

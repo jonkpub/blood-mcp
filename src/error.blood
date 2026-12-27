@@ -30,6 +30,11 @@ priv fn code_for(message: str) -> str {
     if message == "permission denied" || message == "unauthorized" { return "permission_denied" }
     if message == "idempotency conflict" { return "idempotency_conflict" }
     if message == "unknown revision" { return "unknown_revision" }
+    if message == "compiler timed out" || message == "sandboxed job timed out" { return "tool_timeout" }
+    if message == "compiler unavailable" || message == "compiler output unreadable" || message == "blood 0.0.25 is not installed" || message == "blood version mismatch" { return "tool_failure" }
+    if message == "execution sandbox unavailable" { return "sandbox_unavailable" }
+    if message == "refusing to reinitialize an existing store" { return "store_exists" }
+    if message == "unknown session" { return "unknown_session" }
     if message == "stale revision requires reapproval" { return "stale_revision" }
     if message == "guidance conflict" { return "guidance_conflict" }
     "invalid_request"

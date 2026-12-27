@@ -13,6 +13,7 @@ pub fn run_e2e(root: str, bin: str, iroh: str) -> u8 needs { std.sys.Stdio, std.
         if verify_iroh_scopes(state, root, bin, iroh) != 0 { return 1 }
     }
     if broker_check(state, iroh) != 0 { return 1 }
+    if exercise_issue2(state, root, bin, token) != 0 { return 1 }
     let audit = audit_verify_state(state, root) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     std.sys.Stdio.write_out(audit) ?? ()
     std.sys.Stdio.write_out("\nPASS e2e\n") ?? ()
@@ -188,23 +189,23 @@ priv fn exercise_http(state: str, root: str, bin: str, token: str) -> u8 needs {
     std.sys.Net.send(slow, std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: project.example.invalid\r\nContent-Length: 40\r\n\r\n")) ?? ()
     let meta = http_get(port, "/.well-known/oauth-protected-resource/mcp")
     if !meta.contains("200") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("concurrent metadata") }
-    let unauth = http_post(port, "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+    let unauth = http_post(port, "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")
     if !unauth.contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("auth before body") }
     if !http_tool(port, token, "workspace_list", "{}").contains("baseline/placeholder.md") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("http list") }
     if !http_tool(port, token, "workspace_search", "{\"query\":\"synthetic\",\"mode\":\"insensitive\"}").contains("hits") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("http search") }
     let discover = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")
     if !discover.contains("result") && !discover.contains("error") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("discover") }
-    let resources = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\",\"params\":{}}")
+    let resources = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")
     if !resources.contains("result") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("resources") }
     let bad_aud = mint(state, "client-a", "user-a", "blood.read", "bad-aud", 300, "https://wrong.example.invalid/mcp") catch { _ => "" }
-    if !http_post(port, bad_aud, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("audience") }
+    if !http_post(port, bad_aud, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("audience") }
     let readonly = mint(state, "client-b", "user-b", "blood.read", "ro", 300, "https://project.example.invalid/mcp") catch { _ => "" }
     let denied = http_tool(port, readonly, "workspace_apply", "{\"revision\":\"0000000000000000000000000000000000000000\",\"changes\":[{\"action\":\"create\",\"path\":\"experiments/no.txt\",\"text\":\"x\"}]}")
     if !denied.contains("unknown tool") && !denied.contains("permission denied") && !denied.contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("read-only ceiling") }
     let elevated = mint(state, "client-b", "user-b", "blood.read blood.write", "over", 300, "https://project.example.invalid/mcp") catch { _ => "" }
-    if !http_post(port, elevated, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("scope ceiling") }
+    if !http_post(port, elevated, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("scope ceiling") }
     let wildcard = mint(state, "client-a", "user-a", "blood.read *", "wild", 300, "https://project.example.invalid/mcp") catch { _ => "" }
-    if !http_post(port, wildcard, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("wildcard") }
+    if !http_post(port, wildcard, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("wildcard") }
     std.sys.Net.close_quiet(move slow)
     server.abort()
     std.sys.Stdio.write_out("PASS http concurrent auth scopes discover resources\n") ?? ()
@@ -285,7 +286,7 @@ priv fn http_tool(port: u16, token: str, name: str, args: str) -> str needs { st
     payload.push(std.json.encode(name))
     payload.push(",\"arguments\":")
     payload.push(args)
-    payload.push("}}")
+    payload.push(",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")
     http_post(port, token, payload)
 }
 
@@ -545,4 +546,107 @@ priv fn json_field(text: str, key: str) -> str {
     let rest = text[start..text.len()]
     let end = rest.find("\"") catch { _ => rest.len() }
     rest[0..end].clone()
+}
+
+priv fn exercise_issue2(state: str, root: str, bin: str, token: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native, std.sys.Env, std.os.Libc } {
+    if run_ok(bin, ["init", state.clone()], root, "") == 0 { return fail_msg("reinit refused") }
+    let dry = capture_home(bin, ["migrate-dry-run", state.clone()], root) catch { _ => return fail_msg("migrate dry") }
+    if !dry.contains("noop") && !dry.contains("dry_run") { return fail_msg("migrate dry body") }
+    let health = capture_home(bin, ["health", state.clone()], root) catch { _ => return fail_msg("health") }
+    if !health.contains("\"ok\":true") { return fail_msg("health body") }
+    let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("issue2 stdio") }
+    let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("issue2 init") } }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("issue2 ready") } }
+    if !call_ok(mut child, "blood_show", "{\"symbol\":\"std.sys.spawn_io\"}") { child.abort(); return fail_msg("blood_show") }
+    if !call_ok(mut child, "blood_guide", "{\"topic\":\"traps\"}") { child.abort(); return fail_msg("blood_guide") }
+    if !call_ok(mut child, "check_agents_md", "{\"text\":\"Run the tests.\"}") { child.abort(); return fail_msg("agents md") }
+    if !call_ok(mut child, "compare_agents_md", "{\"before\":\"Run the tests.\",\"after\":\"Run `blood test`.\"}") { child.abort(); return fail_msg("compare agents") }
+    if call_ok(mut child, "blood_show", "{\"symbol\":\"--help\"}") { child.abort(); return fail_msg("flag injection") }
+    if call_ok(mut child, "blood_test", "{}") { child.abort(); return fail_msg("sandbox default off") }
+    if !call_ok(mut child, "workspace_events", "{\"cursor\":0}") { child.abort(); return fail_msg("events") }
+    if call_ok(mut child, "workspace_read", "{\"path\":\"../etc/passwd\"}") { child.abort(); return fail_msg("traversal") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => return fail_msg("issue2 close") }
+    let port: u16 = 18741
+    let server = spawn_http(bin, state, root, port, "") catch { _ => return fail_msg("issue2 http") }
+    if !wait_port(port) { server.abort(); return fail_msg("issue2 http start") }
+    let modern = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")
+    if !modern.contains("blood_check") { server.abort(); return fail_msg("modern catalog") }
+    let handshake = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    if !handshake.contains("session required") { server.abort(); return fail_msg("handshake session") }
+    let init = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}")
+    if !init.contains("mcp-session-id") { server.abort(); return fail_msg("session header") }
+    let note = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    if !note.contains("202") { server.abort(); return fail_msg("notification status") }
+    let meta = http_get(port, "/.well-known/oauth-protected-resource/mcp")
+    if !meta.contains("blood.read") || meta.contains("registration_endpoint\":\"http") { server.abort(); return fail_msg("oauth metadata") }
+    server.abort()
+    if exercise_compiler_project(root, bin) != 0 { return 1 }
+    std.sys.Stdio.write_out("PASS issue2 registration compiler protocol sandbox gates\n") ?? ()
+    0
+}
+
+priv fn capture_home(bin: str, args: Vec<str>, home: str) -> str needs { std.sys.Process } fails { Rejected } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env = "BLOOD_MCP_HOME="
+    env.push(home)
+    cmd.env = .Some([env])
+    let out = std.sys.Process.run(cmd) catch { _ => fail reject("capture") }
+    out.stdout.trim().clone()
+}
+
+priv fn exercise_compiler_project(root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.os.Libc, std.sys.Env } {
+    let src = join_path(root, "fixtures/compiler")
+    let state = std.os.temp_dir(std.sys.temp_dir(), "blood-reg") catch { _ => return fail_msg("reg temp") }
+    let _ = Native.chmod(std.bytes.of_str(state), 0o700)
+    let manifest = join_path(state, "manifest.json")
+    let body = registration_manifest(src) catch { _ => return fail_msg("manifest") }
+    write_private(manifest, body)
+    // register refuses unreadied source perms? source is repo fixtures, not a private dir.
+    // Copy fixtures into a private source dir first.
+    let priv_src = join_path(state, "src-copy")
+    let _ = Native.mkdir_0700(std.bytes.of_str(priv_src))
+    copy_tree(src, priv_src, 0) catch { _ => return fail_msg("copy fixtures") }
+    let body2 = registration_manifest(priv_src) catch { _ => return fail_msg("manifest2") }
+    write_private(manifest, body2)
+    let dest = join_path(state, "store")
+    if run_ok(bin, ["register", dest.clone(), manifest.clone()], root, "") != 0 { return fail_msg("register") }
+    let child = spawn_stdio(bin, ["stdio", dest, "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("reg stdio") }
+    let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("reg init") } }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("reg ready") } }
+    let checked = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_check\",\"arguments\":{}}}") catch { _ => { child.abort(); return fail_msg("reg check") } }
+    if !checked.contains("type_mismatch") && !checked.contains("compile_error") { child.abort(); return fail_msg("broken diagnostic") }
+    if !call_ok(mut child, "check_agents_md", "{\"path\":\"AGENTS.md\"}") { child.abort(); return fail_msg("nested agents") }
+    if !call_ok(mut child, "check_agents_md", "{\"path\":\"src/AGENTS.md\"}") { child.abort(); return fail_msg("nested agents child") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => return fail_msg("reg close") }
+    0
+}
+
+priv fn registration_manifest(src: str) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    let files = [
+        "package.blood",
+        "AGENTS.md",
+        "src/main.blood",
+        "src/broken.blood",
+        "src/sample_tests.blood",
+        "src/AGENTS.md",
+    ]
+    let s = "{\"schema\":2,\"project_id\":\"synthetic-compiler\",\"audience\":\"https://project.example.invalid/mcp\",\"roots\":[\"src\"],\"extra_files\":[\"package.blood\",\"AGENTS.md\"],\"clients\":[{\"label\":\"ClientA\"},{\"label\":\"ClientB\"}],\"files\":["
+    let i: u64 = 0
+    for rel in files {
+        if i > 0 { s.push(",") }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(join_path(src, rel), 65_536) catch { _ => fail reject("fixture") }
+        s.push("{\"path\":")
+        s.push(std.json.encode(rel))
+        s.push(",\"sha256\":")
+        s.push(std.json.encode(sha256_hex(data.view_of())?))
+        s.push("}")
+        i += 1
+    }
+    s.push("],\"source\":")
+    s.push(std.json.encode(src))
+    s.push(",\"reviewed\":true}")
+    s
 }

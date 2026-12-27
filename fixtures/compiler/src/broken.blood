@@ -1,0 +1,5 @@
+namespace sample
+
+pub fn broken() -> u8 {
+    "nope"
+}

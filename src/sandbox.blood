@@ -1,0 +1,157 @@
+namespace blood_mcp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ExecArgs {
+    pub revision: str = ""
+    pub filter: str = ""
+    pub cancel: bool = false
+    pub job: str = ""
+}
+
+pub fn isolation_available() -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !(std.sys.Fs.exists("/usr/bin/unshare") catch { _ => false }) { return false }
+    let cmd = std.sys.command("/usr/bin/unshare")
+    std.sys.arg(mut cmd, "--user")
+    std.sys.arg(mut cmd, "--map-root-user")
+    std.sys.arg(mut cmd, "--net")
+    std.sys.arg(mut cmd, "--pid")
+    std.sys.arg(mut cmd, "--fork")
+    std.sys.arg(mut cmd, "--mount-proc")
+    std.sys.arg(mut cmd, "/usr/bin/true")
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=/nonexistent"])
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let out = std.sys.Process.run(cmd) catch { _ => return false }
+    match out.status {
+        .Code(0) => true
+        _ => false
+    }
+}
+
+pub fn exec_enabled(store: Store) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if store.project.exec_enabled { return isolation_available() }
+    let flag = std.sys.Env.var_non_empty("BLOOD_MCP_EXEC") ?? ""
+    flag == "1" && isolation_available()
+}
+
+pub fn blood_exec(mut rt: Runtime, kind: str, args: ExecArgs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
+    require(exec_enabled(rt.store), "execution sandbox unavailable")?
+    require(kind == "test" || kind == "build" || kind == "wasm", "invalid request")?
+    if args.cancel {
+        require(args.job.len() > 0, "invalid request")?
+        return cancel_job(rt.store, args.job)?
+    }
+    let started = std.sys.Clock.now()
+    let rev = resolve_revision(rt.store, rt.principal.identity.label, args.revision)?
+    let files = cached_snapshot(mut rt, rev)?
+    refuse_snapshot_links(files)?
+    let work = materialize_snapshot(rt.store, rev, files)?
+    let job = job_id(rt.store, rev, kind)?
+    record_job(rt.store, job.clone(), "running", rev.clone(), kind)?
+    let blood_args = Vec.new<str>()
+    blood_args.push("--json")
+    if kind == "test" {
+        blood_args.push("test")
+        blood_args.push("--all-reaching")
+        if args.filter.len() > 0 {
+            require(!args.filter.starts_with("-") && args.filter.len() <= 64, "invalid request")?
+            blood_args.push("-k")
+            blood_args.push(args.filter.clone())
+        }
+    } else if kind == "build" {
+        blood_args.push("build")
+        blood_args.push("-o")
+        blood_args.push(join_path(work, "out-native"))
+    } else {
+        blood_args.push("build")
+        blood_args.push("--target")
+        blood_args.push("wasm32-wasip1")
+        blood_args.push("-o")
+        blood_args.push(join_path(work, "out-wasm"))
+    }
+    let out = run_blood_in(work, blood_args, 12_000_000_000, true)?
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000
+    if out.timed_out {
+        record_job(rt.store, job.clone(), "timeout", rev.clone(), kind)?
+        fail reject_code("tool_timeout", "sandboxed job timed out")
+    }
+    let artifact = if kind == "build" { join_path(work, "out-native") } else if kind == "wasm" { join_path(work, "out-wasm") } else { "" }
+    let digest = if artifact.len() > 0 {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(artifact, 8_388_608) catch { _ => std.bytes.Bytes.new() }
+        if data.len() == 0 { "" } else { sha256_hex(data.view_of())? }
+    } else { "" }
+    let status = if out.code == 0 { "completed" } else { "failed" }
+    record_job(rt.store, job.clone(), status, rev.clone(), kind)?
+    emit_event(rt.store, rt.principal.identity.label, "job", status, rev.clone())?
+    let s = "{\"job\":"
+    s.push(std.json.encode(job))
+    s.push(",\"kind\":")
+    s.push(std.json.encode(kind))
+    s.push(",\"revision\":")
+    s.push(std.json.encode(rev))
+    s.push(",\"status\":")
+    s.push(std.json.encode(status))
+    s.push(",\"elapsed_ms\":")
+    std.text.push_u64(mut s, elapsed)
+    s.push(",\"artifact_sha256\":")
+    s.push(std.json.encode(digest))
+    s.push(",\"output\":")
+    s.push(std.json.encode(bound_output(out.stdout)))
+    s.push(",\"isolated\":true,\"network\":\"denied\"}")
+    s
+}
+
+pub fn parity_report(mut rt: Runtime, revision: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
+    let native = blood_exec(mut rt, "build", ExecArgs { revision: revision.clone(), filter: "", cancel: false, job: "" })?
+    let wasm = blood_exec(mut rt, "wasm", ExecArgs { revision: revision.clone(), filter: "", cancel: false, job: "" })?
+    let s = "{\"revision\":"
+    s.push(std.json.encode(revision))
+    s.push(",\"native\":")
+    s.push(native)
+    s.push(",\"wasm\":")
+    s.push(wasm)
+    s.push(",\"psychoscript\":")
+    s.push(std.json.encode(PSYCHOSCRIPT_PIN))
+    s.push(",\"blood\":")
+    s.push(std.json.encode(BLOOD_PIN))
+    s.push("}")
+    s
+}
+
+priv fn refuse_snapshot_links(files: Vec<FileRec>) fails { Rejected } {
+    for f in files {
+        require(!f.path.contains("..") && !f.path.starts_with("/"), "symlink or traversal refused")?
+    }
+}
+
+priv fn job_id(store: Store, rev: str, kind: str) -> str needs { Native, std.sys.Clock } fails { Rejected } {
+    let raw = store.project.id.clone()
+    raw.push(rev)
+    raw.push(kind)
+    std.text.push_i64(mut raw, wall_seconds())
+    sha256_hex(std.bytes.of_str(raw))?
+}
+
+priv fn record_job(store: Store, job: str, status: str, rev: str, kind: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let dir = join_path(store.root, "jobs")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    let body = "{\"job\":"
+    body.push(std.json.encode(job.clone()))
+    body.push(",\"status\":")
+    body.push(std.json.encode(status))
+    body.push(",\"revision\":")
+    body.push(std.json.encode(rev))
+    body.push(",\"kind\":")
+    body.push(std.json.encode(kind))
+    body.push("}")
+    write_private_text(join_path(dir, job), body)?
+}
+
+priv fn cancel_job(store: Store, job: str) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    require(is_hex64(job), "invalid request")?
+    record_job(store, job.clone(), "cancelled", "", "")?
+    let s = "{\"job\":"
+    s.push(std.json.encode(job))
+    s.push(",\"status\":\"cancelled\"}")
+    s
+}

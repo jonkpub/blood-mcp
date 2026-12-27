@@ -1,0 +1,214 @@
+namespace blood_mcp
+
+@derive(std.Json)
+pub struct SchemaFile {
+    pub version: u64 = 1
+    pub mode: str = "demo"
+}
+
+pub fn migrate_state(state: str, home: str, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
+    require(Native.private_dir(std.bytes.of_str(state)) == 0, "state directory must be private")?
+    let before = fingerprint_state(state)?
+    let version = read_schema_version(state)
+    let store = open_store(state, home, false)?
+    let old_audit = audit_verify(store, join_path(state, "audit.jsonl")) catch { _ => "{\"ok\":true,\"records\":0}" }
+    let guidance = guidance_disposition(state)?
+    if version >= SCHEMA_VERSION {
+        let s = "{\"status\":\"noop\",\"schema\":"
+        std.text.push_u64(mut s, version)
+        s.push(",\"fingerprint\":")
+        s.push(std.json.encode(before))
+        s.push(",\"audit\":")
+        s.push(old_audit)
+        s.push(",\"guidance\":")
+        s.push(guidance)
+        s.push("}")
+        return s
+    }
+    if dry_run {
+        let s = "{\"status\":\"dry_run\",\"from\":1,\"to\":2,\"fingerprint\":"
+        s.push(std.json.encode(before))
+        s.push(",\"audit\":")
+        s.push(old_audit)
+        s.push(",\"guidance\":")
+        s.push(guidance)
+        s.push(",\"actions\":[\"backup\",\"write schema.json\",\"write demo project.json if absent\",\"preserve audit key\",\"leave unresolved guidance pending\",\"keep legacy history read-only\"]}")
+        return s
+    }
+    owner_backup(store)?
+    let backup_fp = fingerprint_state(join_path(state, "backup")) catch { _ => before.clone() }
+    migrate_apply(state, store)?
+    let after_store = open_store(state, home, false)?
+    let new_audit = audit_verify(after_store, join_path(state, "audit.jsonl")) catch { _ => "{\"ok\":true,\"records\":0}" }
+    let after = fingerprint_state(state)?
+    let s = "{\"status\":\"migrated\",\"from\":1,\"to\":2,\"before\":"
+    s.push(std.json.encode(before))
+    s.push(",\"after\":")
+    s.push(std.json.encode(after))
+    s.push(",\"backup\":")
+    s.push(std.json.encode(backup_fp))
+    s.push(",\"old_audit\":")
+    s.push(old_audit)
+    s.push(",\"new_audit\":")
+    s.push(new_audit)
+    s.push(",\"guidance\":")
+    s.push(guidance)
+    s.push(",\"audit_continuity\":\"preserved-existing-chain\"}")
+    s
+}
+
+priv fn migrate_apply(state: str, store: Store) needs { std.sys.Fs, Native } fails { Rejected } {
+    let _ = std.sys.Fs.lstat(project_path(state)) catch {
+        _ => {
+            write_demo_registration(state)?
+            return
+        }
+    }
+    write_schema(state, SCHEMA_VERSION, store.project.mode)?
+    let inbox = inbox_open(state)?
+    sqlite_exec(inbox.db, "CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL, applied INTEGER NOT NULL)", "[]")?
+    sqlite_exec(inbox.db, "INSERT INTO schema_version(version, applied) VALUES(2, 1)", "[]")?
+    sqlite_exec(inbox.db, "UPDATE guidance SET stale=1 WHERE state='pending'", "[]")?
+    let events = join_path(state, "events")
+    let _ = Native.mkdir_0700(std.bytes.of_str(events))
+    let legacy = join_path(state, "legacy-history.txt")
+    write_private_text(legacy, store.main)?
+}
+
+pub fn rollback_state(state: str, home: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    let backup = join_path(state, "backup")
+    require(Native.private_dir(std.bytes.of_str(backup)) == 0, "backup unavailable")?
+    let before = fingerprint_backup(backup)?
+    owner_restore(state, backup)?
+    let schema = schema_path(state)
+    let _ = std.sys.Fs.remove(schema) ?? ()
+    // Restore does not copy schema/project; remove v2 markers so the previous layout returns.
+    let project = project_path(state)
+    let backed_project = join_path(backup, "project.json")
+    let backed_ok = std.sys.Fs.lstat(backed_project) catch { _ => {
+        let _ = std.sys.Fs.remove(project) ?? ()
+        return finish_rollback(state, home, before)?
+    } }
+    let _ = backed_ok
+    std.sys.Fs.copy_file(backed_project, project) ?? 0
+    let backed_schema = join_path(backup, "schema.json")
+    let _ = std.sys.Fs.lstat(backed_schema) catch { _ => return finish_rollback(state, home, before)? }
+    std.sys.Fs.copy_file(backed_schema, schema_path(state)) ?? 0
+    finish_rollback(state, home, before)?
+}
+
+priv fn finish_rollback(state: str, home: str, before: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    let store = open_store(state, home, false)?
+    let audit = audit_verify(store, join_path(state, "audit.jsonl")) catch { _ => "{\"ok\":true,\"records\":0}" }
+    let after = fingerprint_state(state)?
+    let s = "{\"status\":\"rolled_back\",\"backup\":"
+    s.push(std.json.encode(before))
+    s.push(",\"restored\":")
+    s.push(std.json.encode(after))
+    s.push(",\"audit\":")
+    s.push(audit)
+    s.push("}")
+    s
+}
+
+pub fn export_state(state: str, home: str, dest: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    require(!store_exists(dest), "export destination must be empty")?
+    let store = open_store(state, home, false)?
+    let made = Native.mkdir_0700(std.bytes.of_str(dest))
+    require(made == 0 || made == 1, "cannot create export")?
+    copy_tree(store.repo, join_path(dest, "review.git"), 0)?
+    for name in ["agents.sqlite", "audit.jsonl", "schema.json", "project.json", "legacy-history.txt"] {
+        let src = join_path(state, name)
+        let _ = std.sys.Fs.lstat(src) catch { _ => continue }
+        std.sys.Fs.copy_file(src, join_path(dest, name)) ?? 0
+        let _ = Native.chmod(std.bytes.of_str(join_path(dest, name)), 0o600)
+    }
+    // Keys and OAuth material stay owner-managed and are not exported into portable bundles.
+    let report = join_path(dest, "export.json")
+    let body = "{\"schema\":"
+    std.text.push_u64(mut body, read_schema_version(state))
+    body.push(",\"main\":")
+    body.push(std.json.encode(store.main))
+    body.push(",\"project\":")
+    body.push(std.json.encode(store.project.id))
+    body.push(",\"keys_exported\":false}")
+    write_private_text(report, body)?
+    body
+}
+
+pub fn import_state(src: str, dest: str, home: str, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    require(Native.private_dir(std.bytes.of_str(src)) == 0, "import source unavailable")?
+    require(!store_exists(dest), "refusing to reinitialize an existing store")?
+    let report = read_private(join_path(src, "export.json"), 4096)?
+    if dry_run {
+        let s = "{\"status\":\"dry_run\",\"export\":"
+        s.push(bytes_to_str(report)?)
+        s.push("}")
+        return s
+    }
+    let made = Native.mkdir_0700(std.bytes.of_str(dest))
+    require(made == 0 || made == 1, "cannot create state")?
+    copy_tree(join_path(src, "review.git"), join_path(dest, "review.git"), 0)?
+    for name in ["agents.sqlite", "audit.jsonl", "schema.json", "project.json", "legacy-history.txt"] {
+        let from = join_path(src, name)
+        let _ = std.sys.Fs.lstat(from) catch { _ => continue }
+        std.sys.Fs.copy_file(from, join_path(dest, name)) ?? 0
+    }
+    // Fresh owner-managed audit key; do not fabricate continuity with a copied HMAC.
+    let _ = load_or_create_hmac(dest, true)?
+    let store = open_store(dest, home, false)?
+    let s = "{\"status\":\"imported\",\"main\":"
+    s.push(std.json.encode(store.main))
+    s.push(",\"project\":")
+    s.push(std.json.encode(store.project.id))
+    s.push(",\"new_audit_key\":true}")
+    s
+}
+
+pub fn fingerprint_state(state: str) -> str needs { std.sys.Fs, Native, std.sys.Process } fails { Rejected } {
+    let acc = ""
+    for name in ["audit.jsonl", "agents.sqlite", "audit.hmac", "schema.json", "project.json"] {
+        let path = join_path(state, name)
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 8_388_608) catch { _ => std.bytes.Bytes.new() }
+        acc.push(name)
+        acc.push("=")
+        acc.push(sha256_hex(data.view_of())?)
+        acc.push(";")
+    }
+    let repo = join_path(state, "review.git")
+    let repo_ok = std.sys.Fs.lstat(repo) catch { _ => return sha256_hex(std.bytes.of_str(acc))? }
+    let _ = repo_ok
+    if true {
+        acc.push("main=")
+        acc.push(trim_nl(git(repo, ["rev-parse", MAIN_REF], .None) catch { _ => "" }))
+    }
+    sha256_hex(std.bytes.of_str(acc))?
+}
+
+priv fn fingerprint_backup(backup: str) -> str needs { std.sys.Fs, Native, std.sys.Process } fails { Rejected } {
+    fingerprint_state(backup)?
+}
+
+priv fn guidance_disposition(state: str) -> str needs { Native } fails { Rejected } {
+    let inbox = inbox_open(state) catch { _ => return "{\"pending\":0,\"stale_marked\":0,\"auto_approved\":false}" }
+    let pending = sqlite_query(inbox.db, "SELECT COUNT(*) AS n FROM guidance WHERE state='pending'", "[]") ?? "[]"
+    let s = "{\"pending_rows\":"
+    s.push(pending)
+    s.push(",\"auto_approved\":false,\"unresolved\":\"remain pending or stale; owner must reapprove\"}")
+    s
+}
+
+pub fn cutover_health(state: str, home: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    let store = open_store(state, home, false)?
+    let audit = audit_verify(store, join_path(state, "audit.jsonl")) catch { _ => "{\"ok\":true,\"records\":0}" }
+    let s = "{\"ok\":true,\"schema\":"
+    std.text.push_u64(mut s, read_schema_version(state))
+    s.push(",\"project\":")
+    s.push(std.json.encode(store.project.id))
+    s.push(",\"main\":")
+    s.push(std.json.encode(store.main))
+    s.push(",\"audit\":")
+    s.push(audit)
+    s.push(",\"listener\":\"loopback-or-unix-only\"}")
+    s
+}

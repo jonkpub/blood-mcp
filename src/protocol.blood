@@ -1,0 +1,220 @@
+namespace blood_mcp
+
+pub const SESSION_TTL_NS: u64 = 900_000_000_000
+pub const MAX_SESSIONS: u64 = 32
+pub const MAX_EVENTS: u64 = 512
+pub const EVENT_TTL_SECS: i64 = 86_400
+
+@derive(std.Json)
+pub struct RpcPeek {
+    pub jsonrpc: str = ""
+    pub method: str = ""
+}
+
+@derive(std.Json)
+pub struct RpcParams {
+    pub protocolVersion: str = ""
+}
+
+@derive(std.Json)
+pub struct RpcMetaWrap {
+    pub protocolVersion: str = ""
+    pub _meta: Option<MetaProto> = .None
+    pub protocolVersion_ignored: str = ""
+}
+
+@derive(std.Json)
+pub struct MetaProto {
+    pub protocolVersion: str = ""
+}
+
+@derive(std.Json)
+pub struct RpcEnvelope {
+    pub jsonrpc: str = ""
+    pub method: str = ""
+    pub params: Option<ParamBlock> = .None
+}
+
+@derive(std.Json)
+pub struct ParamBlock {
+    pub protocolVersion: str = ""
+    pub _meta: Option<MetaFields> = .None
+}
+
+@derive(std.Json)
+pub struct MetaFields {
+    @std.Json(rename: "io.modelcontextprotocol/protocolVersion")
+    pub protocolVersion: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ProtoInfo {
+    pub method: str
+    pub version: str
+    pub modern: bool
+    pub notification: bool
+    pub initialize: bool
+}
+
+@derive(Eq, Show)
+pub struct SessionRec {
+    pub id: str
+    pub principal: str
+    pub version: str
+    pub ready: bool
+    pub created: u64
+}
+
+pub fn parse_protocol(payload: str) -> ProtoInfo fails { Rejected } {
+    let env = std.json.decode<RpcEnvelope>(payload) catch { _ => fail reject("invalid request") }
+    require(env.jsonrpc == "2.0" || env.jsonrpc.len() == 0, "invalid request")?
+    let version = ""
+    let modern = false
+    if env.params is .Some(p) {
+        if p.protocolVersion.len() > 0 { version = p.protocolVersion.clone() }
+        if p._meta is .Some(m) {
+            if m.protocolVersion.len() > 0 {
+                version = m.protocolVersion.clone()
+                modern = version == "2026-07-28"
+            }
+        }
+    }
+    if env.method == "server/discover" { modern = true }
+    ProtoInfo {
+        method: env.method.clone(),
+        version,
+        modern,
+        notification: env.method.starts_with("notifications/"),
+        initialize: env.method == "initialize",
+    }
+}
+
+pub fn supported_version(version: str) -> bool {
+    version.len() == 0 || version == "2026-07-28" || version == "2025-11-25" || version == "2025-06-18" || version == "2025-03-26" || version == "2024-11-05"
+}
+
+pub fn new_session_id(principal: str) -> str needs { Native, std.sys.Clock } fails { Rejected } {
+    let raw = principal.clone()
+    std.text.push_i64(mut raw, wall_seconds())
+    let buf = std.bytes.Bytes.zeroed(16)
+    let slice = buf.slice_mut(0, 16)
+    require(Native.rand_bytes(mut slice) == 0, "rng failed")?
+    raw.push(hex_of(slice))
+    sha256_hex(std.bytes.of_str(raw))?
+}
+
+pub fn session_put(mut sessions: Map<str, SessionRec>, move rec: SessionRec) needs { std.sys.Clock } fails { Rejected } {
+    expire_sessions(mut sessions)
+    require(sessions.len() < MAX_SESSIONS, "busy")?
+    sessions.insert(rec.id.clone(), move rec)
+}
+
+pub fn session_get(sessions: Map<str, SessionRec>, id: str, principal: str) -> SessionRec fails { Rejected } {
+    let rec = sessions.get(id) catch { _ => fail reject("unknown session") }
+    require(rec.principal == principal, "permission denied")?
+    rec
+}
+
+pub fn expire_sessions(mut sessions: Map<str, SessionRec>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let drop = Vec.new<str>()
+    for id in sessions.keys_view() {
+        if sessions.lookup(id) is .Some(rec) {
+            if now - rec.created > SESSION_TTL_NS { drop.push(id.clone()) }
+        }
+    }
+    for id in drop { let _ = sessions.remove(id) }
+}
+
+pub fn emit_event(store: Store, label: str, kind: str, status: str, revision: str) needs { std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
+    let dir = join_path(store.root, "events")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    let path = join_path(dir, label)
+    rotate_events(path)?
+    let stamp = wall_seconds()
+    let line = "{\"ts\":"
+    std.text.push_i64(mut line, stamp)
+    line.push(",\"kind\":")
+    line.push(std.json.encode(kind))
+    line.push(",\"status\":")
+    line.push(std.json.encode(status))
+    line.push(",\"revision\":")
+    line.push(std.json.encode(revision))
+    line.push("}\n")
+    let fd = std.sys.Fs.open(path, .Append) catch {
+        _ => std.sys.Fs.open(path, .ReadWriteCreate) catch { _ => fail reject("event store unavailable") }
+    }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line)) ?? ()
+    std.sys.Fs.sync(fd, .Stable) ?? ()
+    std.sys.Fs.close(move fd) ?? ()
+    let _ = Native.chmod(std.bytes.of_str(path), 0o600)
+}
+
+pub fn read_events(store: Store, label: str, cursor: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Rejected } {
+    let path = join_path(join_path(store.root, "events"), label)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) catch { _ => std.bytes.Bytes.new() }
+    let text = data.to_str() ?? ""
+    let lines = text.lines()
+    let now = wall_seconds()
+    let s = "{\"events\":["
+    let i = cursor
+    let n: u64 = 0
+    while i < lines.len() && n < 50 {
+        if lines[i].len() == 0 { i += 1; continue }
+        if event_expired(lines[i], now) { i += 1; continue }
+        if n > 0 { s.push(",") }
+        s.push(lines[i])
+        i += 1
+        n += 1
+    }
+    s.push("],\"next_cursor\":")
+    std.text.push_u64(mut s, i)
+    s.push(",\"scoped\":true}")
+    s
+}
+
+priv fn event_expired(line: str, now: i64) -> bool {
+    let at = line.find("\"ts\":") catch { _ => return false }
+    let rest = line[at + 5..line.len()]
+    let comma = rest.find(",") catch { _ => rest.len() }
+    let ts = std.num.parse_i64(rest[0..comma]) ?? now
+    now - ts > EVENT_TTL_SECS
+}
+
+priv fn rotate_events(path: str) needs { std.sys.Fs } fails { Rejected } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) catch { _ => return }
+    let text = data.to_str() ?? ""
+    let lines = text.lines()
+    if lines.len() <= MAX_EVENTS { return }
+    let keep = ""
+    let start = lines.len() - MAX_EVENTS
+    let i = start
+    while i < lines.len() {
+        keep.push(lines[i])
+        keep.push("\n")
+        i += 1
+    }
+    std.sys.Fs.write_durable(path, std.bytes.of_str(keep), .Stable) catch { _ => fail reject("event store unavailable") }
+}
+
+pub fn oauth_metadata(resource: str, issuer: str) -> str {
+    let body = "{\"resource\":"
+    body.push(std.json.encode(resource))
+    body.push(",\"authorization_servers\":[")
+    body.push(std.json.encode(issuer))
+    body.push("],\"bearer_methods_supported\":[\"header\"],\"scopes_supported\":[\"blood.read\",\"blood.write\",\"blood.guidance\"],\"resource_signing_alg_values_supported\":[\"RS256\"],\"dpop_bound_access_tokens_required\":false,\"registration_endpoint\":null}")
+    body
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct EventArgs {
+    pub cursor: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TaskArgs {
+    pub job: str = ""
+    pub cancel: bool = false
+}

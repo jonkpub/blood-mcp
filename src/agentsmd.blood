@@ -1,0 +1,206 @@
+namespace blood_mcp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AgentsCheckArgs {
+    pub path: str = ""
+    pub text: str = ""
+    pub revision: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AgentsCompareArgs {
+    pub before: str = ""
+    pub after: str = ""
+}
+
+pub fn check_agents_md(mut rt: Runtime, args: AgentsCheckArgs) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    let rev = resolve_revision(rt.store, rt.principal.identity.label, args.revision)?
+    let files = cached_snapshot(mut rt, rev)?
+    let text = if args.text.trim().len() > 0 {
+        require(args.text.len() <= 32_768, "invalid request")?
+        args.text.clone()
+    } else {
+        require(args.path.len() > 0, "invalid request")?
+        require(!args.path.contains("..") && !args.path.starts_with("/"), "symlink or traversal refused")?
+        require(args.path.ends_with("AGENTS.md"), "invalid request")?
+        file_map_get(files, args.path) ?? fail reject("invalid request")
+    }
+    let own = score_agents(text)
+    let inherited = Vec.new<str>()
+    let ancestors = Vec.new<str>()
+    if args.path.len() > 0 && args.text.trim().len() == 0 {
+        collect_ancestors(files, args.path, mut inherited, mut ancestors, mut own)
+    }
+    encode_agents(rev, own, inherited, ancestors)
+}
+
+pub fn compare_agents_md(args: AgentsCompareArgs) -> str fails { Rejected } {
+    require(args.before.len() <= 32_768 && args.after.len() <= 32_768, "invalid request")?
+    let a = score_agents(args.before)
+    let b = score_agents(args.after)
+    let s = "{\"before\":"
+    s.push(encode_score(a.clone()))
+    s.push(",\"after\":")
+    s.push(encode_score(b.clone()))
+    s.push(",\"new\":")
+    s.push(delta_findings(a.findings, b.findings, true))
+    s.push(",\"resolved\":")
+    s.push(delta_findings(b.findings, a.findings, true))
+    s.push(",\"executed\":false}")
+    s
+}
+
+@derive(Eq, Show)
+struct Score {
+    score: u64
+    lines: u64
+    headings: u64
+    findings: Vec<str>
+    commands: Vec<str>
+    missing_commands: Vec<str>
+}
+
+priv fn score_agents(text: str) -> Score {
+    let findings = Vec.new<str>()
+    let commands = extract_commands(text)
+    let missing = Vec.new<str>()
+    let lower = std.text.lower(text)
+    let lines = text.lines()
+    let headings: u64 = 0
+    let fences: u64 = 0
+    let in_fence = false
+    for line in lines {
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_fence = !in_fence
+            if !in_fence { fences += 1 }
+        }
+        if !in_fence && line.starts_with("#") { headings += 1 }
+    }
+    if in_fence { findings.push("unclosed fence") }
+    if text.trim().len() == 0 { findings.push("empty file") }
+    if lines.len() > 300 { findings.push("file longer than 300 lines") }
+    let score: u64 = 0
+    if has_word(lower, "install") || has_word(lower, "build") || lower.contains("getting started") { score += 20 } else { findings.push("setup or build not mentioned") }
+    if has_word(lower, "test") || has_word(lower, "tests") || lower.contains("blood test") { score += 20 } else { findings.push("testing not mentioned") }
+    if fences > 0 { score += 15 } else { findings.push("no closed code block") }
+    if has_word(lower, "lint") || has_word(lower, "formatter") || has_word(lower, "conventions") { score += 15 } else { findings.push("style not mentioned") }
+    if has_word(lower, "commit") || lower.contains("pull request") || has_word(lower, "branch") { score += 15 } else { findings.push("review not mentioned") }
+    if headings >= 3 { score += 15 } else { findings.push("fewer than three headings") }
+    if (has_word(lower, "test") || has_word(lower, "tests")) && !has_test_example(text) {
+        findings.push("tests mentioned without a code example")
+    }
+    for cmd in commands {
+        if !known_command(cmd) { missing.push(cmd.clone()) }
+    }
+    Score { score, lines: lines.len(), headings, findings, commands, missing_commands: missing }
+}
+
+priv fn collect_ancestors(files: Vec<FileRec>, path: str, mut inherited: Vec<str>, mut ancestors: Vec<str>, mut own: Score) {
+    let parts = path.split("/")
+    if parts.len() < 2 { return }
+    let prefix = ""
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if i > 0 { prefix.push("/") }
+        prefix.push(parts[i])
+        let candidate = prefix.clone()
+        candidate.push("/AGENTS.md")
+        if candidate != path {
+            if file_map_get(files, candidate) is .Some(text) {
+                ancestors.push(candidate.clone())
+                let parent = score_agents(text)
+                inherit_signal(parent, mut own, mut inherited, candidate)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn inherit_signal(parent: Score, mut own: Score, mut inherited: Vec<str>, ancestor: str) {
+    if own.score < 100 {
+        if parent.score >= 20 && own.findings.contains("setup or build not mentioned") {
+            own.score += 20
+            inherited.push(ancestor.clone())
+        }
+    }
+    let _ = parent
+}
+
+priv fn encode_agents(rev: str, own: Score, inherited: Vec<str>, ancestors: Vec<str>) -> str {
+    let s = "{\"revision\":"
+    s.push(std.json.encode(rev))
+    s.push(",\"score\":")
+    std.text.push_u64(mut s, own.score)
+    s.push(",\"ownScore\":")
+    std.text.push_u64(mut s, own.score)
+    s.push(",\"lines\":")
+    std.text.push_u64(mut s, own.lines)
+    s.push(",\"headings\":")
+    std.text.push_u64(mut s, own.headings)
+    s.push(",\"findings\":")
+    s.push(std.json.encode(own.findings))
+    s.push(",\"commands\":")
+    s.push(std.json.encode(own.commands))
+    s.push(",\"missing_commands\":")
+    s.push(std.json.encode(own.missing_commands))
+    s.push(",\"inherited\":")
+    s.push(std.json.encode(inherited))
+    s.push(",\"ancestors\":")
+    s.push(std.json.encode(ancestors))
+    s.push(",\"heuristic\":true,\"executed\":false,\"note\":\"Scores are heuristic. Command existence is reported separately and instructions are never executed.\"}")
+    s
+}
+
+priv fn encode_score(score: Score) -> str {
+    let s = "{\"score\":"
+    std.text.push_u64(mut s, score.score)
+    s.push(",\"findings\":")
+    s.push(std.json.encode(score.findings))
+    s.push(",\"commands\":")
+    s.push(std.json.encode(score.commands))
+    s.push(",\"missing_commands\":")
+    s.push(std.json.encode(score.missing_commands))
+    s.push("}")
+    s
+}
+
+priv fn delta_findings(from: Vec<str>, to: Vec<str>, added: bool) -> str {
+    let out = Vec.new<str>()
+    for f in to {
+        let found = false
+        for g in from { if g == f { found = true } }
+        if !found { out.push(f.clone()) }
+    }
+    let _ = added
+    std.json.encode(out)
+}
+
+priv fn has_word(lower: str, word: str) -> bool {
+    lower.contains(word)
+}
+
+priv fn has_test_example(text: str) -> bool {
+    text.contains("`blood test") || text.contains("`pytest") || text.contains("```")
+}
+
+priv fn extract_commands(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = text.split("`")
+    let i: u64 = 0
+    while i < parts.len() {
+        if i % 2 == 1 {
+            let cmd = parts[i].trim()
+            if cmd.starts_with("blood ") || cmd.starts_with("pytest") || cmd == "blood test" {
+                out.push(cmd.clone())
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn known_command(cmd: str) -> bool {
+    cmd.starts_with("blood check") || cmd.starts_with("blood test") || cmd.starts_with("blood build") || cmd.starts_with("blood lint") || cmd.starts_with("blood show") || cmd.starts_with("blood guide") || cmd.starts_with("blood pkg") || cmd == "blood --version"
+}

@@ -253,11 +253,13 @@ pub fn local_principal(label: str, allow_write: bool) -> Principal {
 }
 
 pub fn tool_allowed(principal: Principal, tool: str) -> bool {
-    let read = tool == "projects" || tool == "read_artifact" || tool == "workspace_list" || tool == "workspace_history" || tool == "workspace_read" || tool == "workspace_search" || tool == "workspace_diff" || tool == "workspace_preview" || tool == "workspace_symbols" || tool == "workspace_callers" || tool == "workspace_diagnostics" || tool == "agent_status" || tool == "agent_guidance_status" || tool == "workspace_op_status" || tool == "workspace_changes" || tool == "workspace_review_query"
+    let read = tool == "projects" || tool == "read_artifact" || tool == "workspace_list" || tool == "workspace_history" || tool == "workspace_read" || tool == "workspace_search" || tool == "workspace_diff" || tool == "workspace_preview" || tool == "workspace_symbols" || tool == "workspace_callers" || tool == "workspace_diagnostics" || tool == "agent_status" || tool == "agent_guidance_status" || tool == "workspace_op_status" || tool == "workspace_changes" || tool == "workspace_review_query" || tool == "blood_check" || tool == "blood_show" || tool == "blood_guide" || tool == "check_agents_md" || tool == "compare_agents_md" || tool == "workspace_events" || tool == "task_status"
     let write = tool == "workspace_apply" || tool == "workspace_revert" || tool == "propose" || tool == "workspace_branch"
+    let exec = tool == "blood_test" || tool == "blood_build" || tool == "blood_wasm"
     let guide = tool == "agent_guidance_submit"
     if read { return has_scope(principal.scopes, "blood.read") }
     if write { return has_scope(principal.scopes, "blood.write") }
+    if exec { return has_scope(principal.scopes, "blood.write") }
     if guide { return has_scope(principal.scopes, "blood.write") || has_scope(principal.scopes, "blood.guidance") }
     false
 }

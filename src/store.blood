@@ -15,6 +15,7 @@ pub struct Store {
     pub home: str
     pub main: str
     pub hmac_key: Vec<u8>
+    pub project: Project
 }
 
 pub fn client_ref(label: str) -> str {
@@ -69,14 +70,15 @@ priv fn char_from(c: u32) -> str {
 
 pub fn open_store(state: str, home: str, init: bool) -> Store needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
     if init {
+        require(!store_exists(state), "refusing to reinitialize an existing store")?
         let made = Native.mkdir_0700(std.bytes.of_str(state))
         require(made == 0 || made == 1, "cannot create state")?
         let _ = Native.chmod(std.bytes.of_str(state), 0o700)
     }
     require(Native.private_dir(std.bytes.of_str(state)) == 0, "state directory must be private")?
     let repo = join_path(state, "review.git")
-    let seed_files = load_seed(home)?
     if init {
+        let seed_files = load_seed(home)?
         git_init(repo)?
         let oid = commit_files(repo, seed_files, .None, seed_message())?
         git_ok(repo, ["update-ref", MAIN_REF, oid.clone(), "0000000000000000000000000000000000000000"])?
@@ -84,16 +86,23 @@ pub fn open_store(state: str, home: str, init: bool) -> Store needs { std.sys.Fs
         git_ok(repo, ["update-ref", client_ref("ClientB"), oid.clone(), "0000000000000000000000000000000000000000"])?
         git_ok(repo, ["update-ref", "refs/heads/approved", oid.clone(), "0000000000000000000000000000000000000000"])?
         git_ok(repo, ["update-ref", "refs/heads/review", oid, "0000000000000000000000000000000000000000"])?
+        write_demo_registration(state)?
     }
     let repo_stat = std.sys.Fs.lstat(repo) catch { _ => fail reject("missing review repository") }
     require(repo_stat.nlink >= 1, "missing review repository")?
     reject_symlinks(repo)?
     let main = trim_nl(git(repo, ["rev-parse", MAIN_REF], .None)?)
     require(is_hex40(main), "invalid baseline")?
+    let project = load_project(state)?
     let snap = snapshot(repo, main)?
-    require(same_files(snap, seed_files), "baseline integrity failed")?
+    if project.mode == "demo" {
+        let seed_files = load_seed(home)?
+        require(same_files(snap, seed_files), "baseline integrity failed")?
+    } else {
+        validate_project_files(project, snap)?
+    }
     let key = load_or_create_hmac(state, init)?
-    Store { root: state.clone(), repo, home: home.clone(), main, hmac_key: key }
+    Store { root: state.clone(), repo, home: home.clone(), main, hmac_key: key, project }
 }
 
 priv fn seed_message() -> str {
@@ -102,7 +111,7 @@ priv fn seed_message() -> str {
     m
 }
 
-priv fn git_init(repo: str) needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
+pub fn git_init(repo: str) needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
     let cmd = std.sys.command("/usr/bin/git")
     std.sys.arg(mut cmd, "init")
     std.sys.arg(mut cmd, "--bare")
@@ -114,7 +123,7 @@ priv fn git_init(repo: str) needs { std.sys.Process, std.sys.Fs } fails { Reject
     let _ = std.sys.Process.run(cmd) catch { _ => fail reject("git init failed") }
 }
 
-priv fn load_or_create_hmac(state: str, init: bool) -> Vec<u8> needs { std.sys.Fs, Native } fails { Rejected } {
+pub fn load_or_create_hmac(state: str, init: bool) -> Vec<u8> needs { std.sys.Fs, Native } fails { Rejected } {
     let path = join_path(state, "audit.hmac")
     if init {
         let buf = std.bytes.Bytes.zeroed(32)
@@ -167,7 +176,7 @@ pub fn validate_files(files: Vec<FileRec>) fails { Rejected } {
     let total = 0
     let seen = Map.new<str, bool>()
     for f in files {
-        require(path_ok(f.path, false), "protected or unknown root")?
+        require(tree_path_ok(f.path), "protected or unknown root")?
         require(f.data.len() <= MAX_FILE_BYTES, "size limit")?
         require(!f.data.contains("\0"), "invalid request")?
         total += f.data.len()
@@ -264,6 +273,20 @@ priv fn parse_batch(blob: str, names: Vec<str>) -> Vec<FileRec> fails { Rejected
     }
     validate_files(files)?
     files
+}
+
+pub fn tree_path_ok(path: str) -> bool {
+    if path == "package.blood" || path == "workspace.blood" || path == "AGENTS.md" || path == "package.lock" { return true }
+    if path.len() < 3 || path.len() > 220 { return false }
+    if path.contains("..") || path.starts_with("/") { return false }
+    let parts = path.split("/")
+    if parts.len() < 1 || parts.len() > 10 { return false }
+    for x in parts {
+        if !component_ok_public(x) { return false }
+        let lower = ascii_lower_pub(x)
+        if lower == "private" || lower == "credentials" || lower == "secrets" || lower.ends_with(".pem") || lower.ends_with(".key") { return false }
+    }
+    allowed_suffix_public(parts[parts.len() - 1]) || parts[parts.len() - 1] == "AGENTS.md" || parts[parts.len() - 1] == "package.blood"
 }
 
 priv fn find_from(s: str, needle: str, from: u64) -> u64 fails { NotFound } {

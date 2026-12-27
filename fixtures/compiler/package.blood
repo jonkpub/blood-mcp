@@ -1,0 +1,5 @@
+Package {
+    name: "sample"
+    entry: "sample.main"
+    src: "src"
+}
