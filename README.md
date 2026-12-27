@@ -5,7 +5,7 @@ A project-scoped MCP bridge for reviewing files and coordinating agents. This re
 ## Capabilities
 
 - MCP tools for synthetic artifacts, virtual workspace listing/history/read/search/apply, dry-run preview, diff, revert, text-only symbol/caller/diagnostic review, agent status, and isolated guidance.
-- Owner-local project registration, versioned migration/rollback, Blood 0.0.25 compiler diagnostics/docs, AGENTS.md review, scoped event feeds, and opt-in sandboxed test/build jobs.
+- Owner-local project registration, versioned migration/rollback, Blood 0.0.25 compiler diagnostics/docs, AGENTS.md review, scoped event feeds, and disabled execution tools pending verified isolation.
 - Atomic multi-file edits on **per-client review branches**, conditioned on revision and file hashes. Immutable synthetic baseline (`main`), bounded storage/history, rejected traversal and symlinks.
 - Owner-local coordinator CLI. Guidance is bounded and idempotent. Submitting client labels are visible only to the coordinator.
 - Local STDIO with bounded framing (512 KiB). Loopback Streamable HTTP with RS256 access tokens, Host/Origin checks, duplicate-header rejection, and per-tool scopes.
@@ -59,7 +59,7 @@ Accepted guidance may be rejected or cancelled. If the reviewed revision is stal
 
 Owner maintenance: `./blood-mcp archive STATE`, `./blood-mcp gc STATE`, `./blood-mcp backup STATE`, `./blood-mcp restore STATE [BACKUP]`, `./blood-mcp audit-verify STATE`, `./blood-mcp merge-preview STATE ClientA`, and `./blood-mcp merge-approve STATE ClientA`.
 
-Owner registration and cutover: `./blood-mcp register STATE MANIFEST`, `./blood-mcp migrate-dry-run STATE`, `./blood-mcp migrate STATE`, `./blood-mcp rollback STATE`, `./blood-mcp export STATE DEST`, `./blood-mcp import SRC DEST`, and `./blood-mcp health STATE`. See [DEPLOY.md](DEPLOY.md) and [RELEASE.md](RELEASE.md).
+Owner registration and cutover: `./blood-mcp register STATE MANIFEST`, `./blood-mcp migrate-dry-run STATE`, `./blood-mcp migrate STATE`, `./blood-mcp rollback STATE`, and `./blood-mcp health STATE`. See [DEPLOY.md](DEPLOY.md) and [RELEASE.md](RELEASE.md). Whole-store portable export/import is deliberately unavailable; use owner-reviewed file transfer to a fresh state. Execution tools remain disabled. Legacy unanchored audit state is not automatically adopted.
 
 Set `BLOOD_MCP_UNIX` to a private socket path to expose the same authenticated HTTP protocol to the Iroh adapter. On that socket the backend checks OS peer credentials and the `X-Blood-Iroh-Peer` binding in `peers.json`.
 
@@ -95,6 +95,6 @@ Revocation: `revoked.txt` holds SHA-256 hex of JTIs, one per line. Malformed lin
 
 Local STDIO and absent per-client OAuth scopes default to read-only. HTTP authentication requires the exact project audience and `blood.read`. The owner must explicitly list each client permission in `oauth.json`. A token may add `blood.write` or `blood.guidance` only when that client's ceiling allows it. A valid read-only client can see tool descriptions, but `workspace_apply`, `propose`, `workspace_revert`, and `agent_guidance_submit` are rejected before mutation. Guidance submit is allowed with `blood.write` or the separate `blood.guidance` scope when the ceiling includes it.
 
-The Iroh client needs a real 15-minute-or-shorter access token from the existing OAuth issuer. The adapter reloads the owner-protected token file every request, so rotation works without restarting the STDIO session. Use a provider-supported OAuth client or vault integration. Never turn a user session or arbitrary provider token into a project token. No OAuth refresh implementation or token endpoint is invented here. The adapter does not silently retry writes.
+The Iroh client needs a real 15-minute-or-shorter access token from the existing OAuth issuer. The adapter reloads the owner-protected token file every request, so rotation works without restarting the STDIO session. Use a provider-supported OAuth client or vault integration. Never turn a user session or arbitrary provider token into a project token. The adapter includes an owner-configured broker for existing refresh-token issuers; it does not provide an issuer or invent a token endpoint. The adapter does not silently retry writes.
 
 See [IROH.md](IROH.md), [OPENCODE.md](OPENCODE.md), [CRYPTO.md](CRYPTO.md), and [iroh-adapter/README.md](iroh-adapter/README.md).
