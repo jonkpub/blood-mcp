@@ -224,6 +224,13 @@ priv fn blood_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Rejected } 
         let p = join_path(join_path(home, ".blood"), "bin/blood")
         if std.sys.Fs.exists(p) catch { _ => false } { return p }
     }
+    if std.sys.Env.var_non_empty("PATH") is .Some(path) {
+        for dir in path.split(":") {
+            if dir.len() == 0 { continue }
+            let candidate = join_path(dir, "blood")
+            if std.sys.Fs.exists(candidate) catch { _ => false } { return candidate }
+        }
+    }
     if std.sys.Fs.exists("/usr/local/bin/blood") catch { _ => false } { return "/usr/local/bin/blood" }
     if std.sys.Fs.exists("/home/ubuntu/.blood/bin/blood") catch { _ => false } { return "/home/ubuntu/.blood/bin/blood" }
     fail reject_code("tool_failure", "blood 0.0.25 is not installed")

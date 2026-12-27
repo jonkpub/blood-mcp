@@ -26,7 +26,7 @@ priv fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn setup_state(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native } {
+priv fn setup_state(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.sys.Env } {
     if run_ok(bin, ["init", state.clone()], root, "") != 0 { return fail_msg("init") }
     let priv_path = join_path(state, "issuer.key")
     let pub_path = join_path(state, "public.pem")
@@ -83,19 +83,38 @@ priv fn b64url_bytes(data: [u8]) -> str {
     std.enc.base64_str(data, .UrlNoPad)
 }
 
-priv fn run_ok(bin: str, args: Vec<str>, home: str, unix: str) -> u8 needs { std.sys.Process } {
-    let cmd = std.sys.command(bin)
-    for a in args { std.sys.arg(mut cmd, a) }
+priv fn child_env(home: str, unix: str) -> Vec<str> needs { std.sys.Env } {
     let env = Vec.new<str>()
     let home_env = "BLOOD_MCP_HOME="
     home_env.push(home)
     env.push(home_env)
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) {
+        let row = "HOME="
+        row.push(h)
+        env.push(row)
+    }
+    if std.sys.Env.var_non_empty("PATH") is .Some(p) {
+        let row = "PATH="
+        row.push(p)
+        env.push(row)
+    }
+    if std.sys.Env.var_non_empty("BLOOD_MCP_BLOOD") is .Some(b) {
+        let row = "BLOOD_MCP_BLOOD="
+        row.push(b)
+        env.push(row)
+    }
     if unix.len() > 0 {
         let u = "BLOOD_MCP_UNIX="
         u.push(unix)
         env.push(u)
     }
-    cmd.env = .Some(env)
+    env
+}
+
+priv fn run_ok(bin: str, args: Vec<str>, home: str, unix: str) -> u8 needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(child_env(home, unix))
     cmd.stdout = .Null
     cmd.stderr = .Null
     let out = std.sys.Process.run(cmd) catch { _ => return 1 }
@@ -105,12 +124,10 @@ priv fn run_ok(bin: str, args: Vec<str>, home: str, unix: str) -> u8 needs { std
     }
 }
 
-priv fn spawn_stdio(bin: str, args: Vec<str>, home: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn spawn_stdio(bin: str, args: Vec<str>, home: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command(bin)
     for a in args { std.sys.arg(mut cmd, a) }
-    let env = "BLOOD_MCP_HOME="
-    env.push(home)
-    cmd.env = .Some([env])
+    cmd.env = .Some(child_env(home, ""))
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
 }
 
@@ -141,7 +158,7 @@ priv fn read_line(mut child: std.sys.IoChild) -> str needs { std.sys.Process } f
     ""
 }
 
-priv fn smoke_stdio(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+priv fn smoke_stdio(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA"], root) catch { _ => return fail_msg("stdio spawn") }
     let init = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ci\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("init") } }
     if !init.contains("\"result\"") { child.abort(); return fail_msg("initialize") }
@@ -157,7 +174,7 @@ priv fn smoke_stdio(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio
 }
 
 
-priv fn exercise_stdio(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+priv fn exercise_stdio(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("stdio") }
     let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("stdio init") } }
     notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("stdio ready") } }
@@ -181,7 +198,7 @@ priv fn call_ok(mut child: std.sys.IoChild, name: str, args: str) -> bool needs 
     reply.contains("\"result\"") && !reply.contains("\"isError\":true")
 }
 
-priv fn exercise_http(state: str, root: str, bin: str, token: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native } {
+priv fn exercise_http(state: str, root: str, bin: str, token: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     let port: u16 = 18731
     let server = spawn_http(bin, state, root, port, "") catch { _ => return fail_msg("http spawn") }
     if !wait_port(port) { server.abort(); return fail_msg("http start") }
@@ -213,7 +230,7 @@ priv fn exercise_http(state: str, root: str, bin: str, token: str) -> u8 needs {
     0
 }
 
-priv fn spawn_http(bin: str, state: str, home: str, port: u16, unix: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn spawn_http(bin: str, state: str, home: str, port: u16, unix: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, "http")
     std.sys.arg(mut cmd, state)
@@ -221,16 +238,7 @@ priv fn spawn_http(bin: str, state: str, home: str, port: u16, unix: str) -> std
     let p = ""
     std.text.push_u64(mut p, port.to_u64())
     std.sys.arg(mut cmd, p)
-    let env = Vec.new<str>()
-    let h = "BLOOD_MCP_HOME="
-    h.push(home)
-    env.push(h)
-    if unix.len() > 0 {
-        let u = "BLOOD_MCP_UNIX="
-        u.push(unix)
-        env.push(u)
-    }
-    cmd.env = .Some(env)
+    cmd.env = .Some(child_env(home, unix))
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
 }
 
@@ -300,7 +308,7 @@ priv fn read_http(conn: std.os.Fd) -> str needs { std.sys.Net } {
     buf.to_str() ?? ""
 }
 
-priv fn exercise_iroh(state: str, root: str, bin: str, iroh: str, token: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native } {
+priv fn exercise_iroh(state: str, root: str, bin: str, iroh: str, token: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     let sock = join_path(state, "backend.sock")
     let server = spawn_http(bin, state, root, 18732, sock) catch { _ => return fail_msg("iroh backend") }
     let i: u64 = 0
@@ -352,7 +360,7 @@ priv fn exercise_iroh(state: str, root: str, bin: str, iroh: str, token: str) ->
     0
 }
 
-priv fn verify_iroh_scopes(state: str, root: str, bin: str, iroh: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+priv fn verify_iroh_scopes(state: str, root: str, bin: str, iroh: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     // Re-pair after the previous revocation cleared peers.json.
     let sock = join_path(state, "backend.sock")
     let server = spawn_http(bin, state, root, 18733, sock) catch { _ => return fail_msg("scope backend") }
@@ -436,7 +444,7 @@ priv fn verify_iroh_scopes(state: str, root: str, bin: str, iroh: str) -> u8 nee
     0
 }
 
-priv fn broker_check(state: str, iroh: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native } {
+priv fn broker_check(state: str, iroh: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     if iroh.len() == 0 { return 0 }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(18991), std.sys.ListenOptions {}) catch { _ => return fail_msg("broker listen") }
     // The broker is a separate process; answer one renewal from this process after spawn by... 
@@ -557,7 +565,7 @@ priv fn exercise_nogo_gates(state: str, root: str, bin: str) -> u8 needs { std.s
     0
 }
 
-priv fn exercise_show_any_cwd(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.os.Libc } {
+priv fn exercise_show_any_cwd(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.os.Libc, std.sys.Env } {
     let child = spawn_stdio_cwd(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root, "/tmp") catch { _ => return fail_msg("show cwd spawn") }
     let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("show cwd init") } }
     notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("show cwd ready") } }
@@ -569,12 +577,10 @@ priv fn exercise_show_any_cwd(state: str, root: str, bin: str) -> u8 needs { std
     0
 }
 
-priv fn spawn_stdio_cwd(bin: str, args: Vec<str>, home: str, cwd: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn spawn_stdio_cwd(bin: str, args: Vec<str>, home: str, cwd: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command(bin)
     for a in args { std.sys.arg(mut cmd, a) }
-    let env = "BLOOD_MCP_HOME="
-    env.push(home)
-    cmd.env = .Some([env])
+    cmd.env = .Some(child_env(home, ""))
     std.sys.in_dir(mut cmd, cwd)
     std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
 }
@@ -662,7 +668,7 @@ priv fn http_tool_session(port: u16, token: str, session: str, name: str, args: 
     http_post_session(port, token, session, payload)
 }
 
-priv fn exercise_cross_process_audit(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+priv fn exercise_cross_process_audit(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let a = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("audit proc a") }
     let b = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientB", "--allow-write"], root) catch { _ => { a.abort(); return fail_msg("audit proc b") } }
     let _ = rpc(mut a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { a.abort(); b.abort(); return fail_msg("audit proc a init") } }
@@ -768,12 +774,10 @@ priv fn exercise_issue2(state: str, root: str, bin: str, token: str) -> u8 needs
     0
 }
 
-priv fn capture_home(bin: str, args: Vec<str>, home: str) -> str needs { std.sys.Process } fails { Rejected } {
+priv fn capture_home(bin: str, args: Vec<str>, home: str) -> str needs { std.sys.Process, std.sys.Env } fails { Rejected } {
     let cmd = std.sys.command(bin)
     for a in args { std.sys.arg(mut cmd, a) }
-    let env = "BLOOD_MCP_HOME="
-    env.push(home)
-    cmd.env = .Some([env])
+    cmd.env = .Some(child_env(home, ""))
     let out = std.sys.Process.run(cmd) catch { _ => fail reject("capture") }
     out.stdout.trim().clone()
 }
