@@ -26,7 +26,7 @@ pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Chang
     let before = files.clone()
     let touched = Vec.new<str>()
     for op in changes {
-        require(path_ok(op.path, true) || path_ok_project(store.project, op.path, true), "protected or unknown root")?
+        require(path_ok_project(store.project, op.path, true), "protected or unknown root")?
         require(!contains_str(touched, op.path), "invalid request")?
         touched.push(op.path.clone())
         if op.action == "create" {
@@ -48,7 +48,7 @@ pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Chang
             let text = patched.to_str() catch { _ => fail reject("invalid request") }
             files = put_file(files, op.path, text)
         } else if op.action == "rename" {
-            require(path_ok(op.destination, true) || path_ok_project(store.project, op.destination, true), "protected or unknown root")?
+            require(path_ok_project(store.project, op.destination, true), "protected or unknown root")?
             require(!contains_str(touched, op.destination), "invalid request")?
             let cur = file_map_get(files, op.path) ?? fail reject("file conflict")
             require(sha256_hex(std.bytes.of_str(cur))? == op.sha256, "file conflict")?
@@ -60,6 +60,7 @@ pub fn apply_changes(store: Store, label: str, revision: str, changes: Vec<Chang
             fail reject("unknown action")
         }
     }
+    validate_project_files(store.project, files)?
     validate_files(files)?
     if same_files(before, files) {
         return encode_apply(revision, revision, "noop", touched)
@@ -268,7 +269,7 @@ pub fn undo_paths(store: Store, label: str, revision: str, target: str, paths: V
     let prior = snapshot(store.repo, resolved)?
     let files = current.clone()
     for path in paths {
-        require(path_ok(path, true) || path_ok_project(store.project, path, true), "protected or unknown root")?
+        require(path_ok_project(store.project, path, true), "protected or unknown root")?
         // Refuse if a later commit than target changed the file, unless the caller confirmed.
         if file_changed_after(store, label, resolved, revision, path)? && !confirm {
             fail reject("file conflict")

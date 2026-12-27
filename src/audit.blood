@@ -27,49 +27,83 @@ pub fn audit_open(state: str) -> Audit needs { std.sys.Fs } {
     Audit { path: path, fail_count: 0, fail_window_start: 0, prev: prev, seq: seq }
 }
 
-pub fn audit_write(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native } {
-    // Logging must never change the caller-visible auth result.
-    rotate_if_needed(audit.path)
-    audit.seq += 1
-    let stamp = wall_seconds()
+@derive(std.Json)
+struct AuditHead { records: u64, mac: str }
+@derive(std.Json)
+struct AuditEnvelope { seq: u64, prev: str, mac: str }
+
+pub fn audit_initialize(store: Store) needs { std.sys.Fs, Native } fails { Rejected } {
+    let path = join_path(store.root, "audit.jsonl")
+    let head = join_path(store.root, "audit.head")
+    std.sys.Fs.write_durable(path, [], .Stable) catch { _ => fail reject("audit unavailable") }
+    let _ = Native.chmod(std.bytes.of_str(path), 0o600)
+    write_private_text(head, std.json.encode(AuditHead { records: 0, mac: "0" }))?
+}
+
+priv fn verify_chain(store: Store, path: str) -> AuditHead needs { std.sys.Fs, Native } fails { Rejected } {
+    let data = read_private(path, 8_388_608)?
+    let text = bytes_to_str(data)?
+    let prev = "0"
+    let n: u64 = 0
+    for line in text.lines() {
+        if line.len() == 0 { continue }
+        let row = std.json.decode<AuditEnvelope>(line) catch { _ => fail reject("audit chain broken") }
+        require(row.seq == n + 1 && row.prev == prev, "audit chain broken")?
+        let mac_at = line.find("\"mac\":\"") catch { _ => fail reject("audit chain broken") }
+        require(mac_at > 0 && mac_at + 7 < line.len(), "audit chain broken")?
+        let body = line[0..mac_at - 1].clone()
+        body.push("}")
+        require(hmac_hex(store.hmac_key.view_of(), std.bytes.of_str(body))? == row.mac, "audit chain broken")?
+        prev = row.mac
+        n += 1
+    }
+    AuditHead { records: n, mac: prev }
+}
+
+priv fn verified_head(store: Store, path: str) -> AuditHead needs { std.sys.Fs, Native } fails { Rejected } {
+    let actual = verify_chain(store, path)?
+    let raw = read_private(join_path(store.root, "audit.head"), 4096)?
+    let head = std.json.decode<AuditHead>(bytes_to_str(raw)?) catch { _ => fail reject("audit head unavailable") }
+    require(actual.records == head.records && actual.mac == head.mac, "audit head mismatch")?
+    actual
+}
+
+pub fn audit_write(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    let lock = std.sys.Fs.lock_path_within(join_path(store.root, "audit.lock"), std.time.millis(LOCK_TIMEOUT_MS)) catch { _ => fail reject("audit busy") }
+    let result = append_verified(mut audit, store, row) catch {
+        err => { std.sys.Fs.Lock.release(move lock); fail err }
+    }
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn append_verified(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    let head = verified_head(store, audit.path)?
+    let size = std.sys.Fs.lstat(audit.path) catch { _ => fail reject("audit unavailable") }
+    require(size.len < 8_000_000, "audit archive required")?
+    let next = head.records + 1
     let body = "{\"seq\":"
-    std.text.push_u64(mut body, audit.seq)
+    std.text.push_u64(mut body, next)
     body.push(",\"ts\":")
-    std.text.push_i64(mut body, stamp)
+    std.text.push_i64(mut body, wall_seconds())
     body.push(",\"prev\":")
-    body.push(std.json.encode(audit.prev.clone()))
+    body.push(std.json.encode(head.mac))
     body.push(",\"event\":")
     body.push(row)
     body.push("}")
-    let mac = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str(body)) ?? "0"
-    let line = body.clone()
-    // splice mac before the closing brace
+    let mac = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str(body))?
     let chained = body[0..body.len() - 1].clone()
     chained.push(",\"mac\":\"")
     chained.push(mac.clone())
     chained.push("\"}\n")
-    let _ = line
-    append_line(audit.path, chained)
+    let fd = std.sys.Fs.open(audit.path, .Append) catch { _ => fail reject("audit unavailable") }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(chained)) catch { _ => { std.sys.Fs.close(move fd) ?? (); fail reject("audit append failed") } }
+    std.sys.Fs.sync(fd, .Stable) catch { _ => { std.sys.Fs.close(move fd) ?? (); fail reject("audit sync failed") } }
+    std.sys.Fs.close(move fd) catch { _ => fail reject("audit close failed") }
+    // Crash between log and anchor writes fails closed and requires owner recovery.
+    write_private_text(join_path(store.root, "audit.head"), std.json.encode(AuditHead { records: next, mac: mac.clone() }))?
+    audit.seq = next
     audit.prev = mac
-}
-
-priv fn append_line(path: str, line: str) needs { std.sys.Fs, Native } {
-    let fd = std.sys.Fs.open(path, .Append) catch {
-        _ => std.sys.Fs.open(path, .ReadWriteCreate) catch { _ => return }
-    }
-    std.sys.Fs.write_all(fd, std.bytes.of_str(line)) ?? ()
-    std.sys.Fs.sync(fd, .Stable) ?? ()
-    std.sys.Fs.close(move fd) ?? ()
-    let _ = Native.chmod(std.bytes.of_str(path), 0o600)
-}
-
-priv fn rotate_if_needed(path: str) needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch { _ => return }
-    if st.len > 4_194_304 {
-        let bak = path.clone()
-        bak.push(".1")
-        std.sys.Fs.rename(path, bak) ?? ()
-    }
 }
 
 pub fn audit_auth_denied(mut audit: Audit, store: Store) needs { std.sys.Fs, std.sys.Clock, Native } {
@@ -77,14 +111,14 @@ pub fn audit_auth_denied(mut audit: Audit, store: Store) needs { std.sys.Fs, std
     if audit.fail_window_start == 0 || now - audit.fail_window_start > 60_000_000_000 {
         if audit.fail_count > 0 {
             let row = auth_row(store, audit.fail_count)
-            audit_write(mut audit, store, row)
+            audit_write(mut audit, store, row) ?? ()
         }
         audit.fail_count = 1
         audit.fail_window_start = now
     } else {
         audit.fail_count += 1
         if audit.fail_count == 1 || audit.fail_count % 25 == 0 {
-            audit_write(mut audit, store, auth_row(store, audit.fail_count))
+            audit_write(mut audit, store, auth_row(store, audit.fail_count)) ?? ()
         }
     }
 }
@@ -99,11 +133,11 @@ priv fn auth_row(store: Store, count: u64) -> str needs { Native } {
     s
 }
 
-pub fn audit_event(mut audit: Audit, store: Store, actor: str, tool: str, status: str) needs { std.sys.Fs, std.sys.Clock, Native } {
-    audit_event_ex(mut audit, store, actor, tool, status, "", "")
+pub fn audit_event(mut audit: Audit, store: Store, actor: str, tool: str, status: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    audit_event_ex(mut audit, store, actor, tool, status, "", "")?
 }
 
-pub fn audit_event_ex(mut audit: Audit, store: Store, actor: str, tool: str, status: str, revision: str, transport: str) needs { std.sys.Fs, std.sys.Clock, Native } {
+pub fn audit_event_ex(mut audit: Audit, store: Store, actor: str, tool: str, status: str, revision: str, transport: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
     let actor_mac = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str(actor)) ?? "0"
     let s = "{\"status\":"
     s.push(std.json.encode(status))
@@ -116,28 +150,13 @@ pub fn audit_event_ex(mut audit: Audit, store: Store, actor: str, tool: str, sta
     s.push(",\"transport\":")
     s.push(std.json.encode(transport))
     s.push("}")
-    audit_write(mut audit, store, s)
+    audit_write(mut audit, store, s)?
 }
 
 pub fn audit_verify(store: Store, path: str) -> str needs { std.sys.Fs, Native } fails { Rejected } {
-    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 8_388_608) catch { _ => fail reject("audit unavailable") }
-    let text = bytes_to_str(data)?
-    let prev = "0"
-    let n: u64 = 0
-    for line in text.lines() {
-        if line.len() == 0 { continue }
-        let mac_at = line.find("\"mac\":\"") catch { _ => fail reject("audit chain broken") }
-        let body = line[0..mac_at - 1].clone()
-        body.push("}")
-        let mac = line[mac_at + 7..line.len() - 2].clone()
-        let expect = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str(body))?
-        require(expect == mac, "audit chain broken")?
-        require(body.contains(prev) || prev == "0", "audit chain broken")?
-        prev = mac
-        n += 1
-    }
+    let head = verified_head(store, path)?
     let s = "{\"ok\":true,\"records\":"
-    std.text.push_u64(mut s, n)
+    std.text.push_u64(mut s, head.records)
     s.push("}")
     s
 }

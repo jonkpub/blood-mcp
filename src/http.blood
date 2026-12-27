@@ -192,12 +192,15 @@ priv fn gate_request(mut rt: Runtime, cfg: HttpConfig, req: HttpReq, unix: bool,
             return 403
         }
         if header(req, "x-blood-iroh-peer") is .Some(peer_id) {
-            if !peer_bound(rt.store.root, peer_id, principal.identity.client_id) {
+            if !peer_bound(rt.store.root, peer_id, principal.identity.client_id, principal.identity.label) {
                 reply_close(fd, 403, "text/plain", "forbidden", [])
                 return 403
             }
             rt.peer = peer_id
             rt.transport = "iroh"
+        } else {
+            reply_close(fd, 403, "text/plain", "forbidden", [])
+            return 403
         }
     }
     rt.principal = principal
@@ -205,11 +208,21 @@ priv fn gate_request(mut rt: Runtime, cfg: HttpConfig, req: HttpReq, unix: bool,
     0
 }
 
-priv fn peer_bound(state: str, peer: str, client_id: str) -> bool needs { std.sys.Fs, Native } {
+@derive(std.Json)
+struct PeerBinding { id: str, client_id: str, label: str }
+@derive(std.Json)
+struct PeerBindings { peers: Vec<PeerBinding> }
+priv fn peer_bound(state: str, peer: str, client_id: str, label: str) -> bool needs { std.sys.Fs, Native } {
     let path = join_path(state, "peers.json")
     let raw = read_private(path, 16_384) catch { _ => return false }
     let text = raw.to_str() ?? ""
-    text.contains(peer) && text.contains(client_id)
+    let bindings = std.json.decode<PeerBindings>(text) catch { _ => return false }
+    if bindings.peers.len() > 32 { return false }
+    let matches: u64 = 0
+    for binding in bindings.peers {
+        if binding.id == peer && binding.client_id == client_id && binding.label == label { matches += 1 }
+    }
+    matches == 1
 }
 
 priv fn reply_close(fd: i32, status: u16, ctype: str, body: str, extra: [(str, str)]) needs { std.os.Libc } {
@@ -481,10 +494,13 @@ priv fn latest_session(sessions: Map<str, SessionRec>, principal: str) -> str {
 priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource> needs { std.sys.Process, std.sys.Fs, Native } {
     let _ = cursor
     let items = Vec.new<mcp.Resource>()
+    if !has_scope(rt.principal.scopes, "blood.read") { return mcp.Page { items, next_cursor: .None } }
+    let _ = audit_verify(rt.store, join_path(rt.store.root, "audit.jsonl")) catch { _ => return mcp.Page { items, next_cursor: .None } }
     let ids = history(rt.store, rt.principal.identity.label) catch { _ => [] }
     if ids.len() > 0 {
         let files = snapshot(rt.store.repo, ids[0]) catch { _ => [] }
         for f in files {
+            if !path_ok_project(rt.store.project, f.path, false) || !path_allowed(rt.principal, f.path, false) { continue }
             let uri = "blood://workspace/"
             uri.push(f.path)
             items.push(mcp.Resource { uri, name: f.path.clone(), mime_type: .Some("text/plain"), size: .Some(f.data.len()) })
@@ -494,16 +510,20 @@ priv fn resource_page(rt: Runtime, cursor: Option<str>) -> mcp.Page<mcp.Resource
 }
 
 priv fn read_resource(rt: Runtime, uri: str) -> str needs { std.sys.Process, std.sys.Fs, Native } fails { Rejected } {
+    require(has_scope(rt.principal.scopes, "blood.read"), "not found")?
+    audit_verify(rt.store, join_path(rt.store.root, "audit.jsonl"))?
     if uri.starts_with("blood://workspace-revision/") {
         let rest = uri[27..uri.len()]
         let slash = rest.find("/") catch { _ => fail reject("not found") }
         let rev = resolve_revision(rt.store, rt.principal.identity.label, rest[0..slash].clone())?
         let path = rest[slash + 1..rest.len()].clone()
+        require(path_ok_project(rt.store.project, path, false) && path_allowed(rt.principal, path, false), "not found")?
         let files = snapshot(rt.store.repo, rev)?
         return file_map_get(files, path) ?? fail reject("not found")
     }
     require(uri.starts_with("blood://workspace/"), "not found")?
     let path = uri[18..uri.len()]
+    require(path_ok_project(rt.store.project, path, false) && path_allowed(rt.principal, path, false), "not found")?
     let ids = history(rt.store, rt.principal.identity.label)?
     let files = snapshot(rt.store.repo, ids[0])?
     file_map_get(files, path) ?? fail reject("not found")

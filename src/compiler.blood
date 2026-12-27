@@ -102,14 +102,14 @@ pub fn blood_check(mut rt: Runtime, revision: str) -> str needs { std.sys.Fs, st
     bound_output(s)
 }
 
-pub fn blood_show(symbol: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Rejected } {
+pub fn blood_show(symbol: str, trusted_home: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Rejected } {
     require(symbol_ok(symbol), "invalid request")?
     let started = std.sys.Clock.now()
     let version = pinned_blood_version()?
-    let out = run_blood_global(["show", "--sig", "--docs", "--json", symbol.clone()], COMPILER_TIMEOUT_NS)?
+    let out = run_blood_in(trusted_home, ["show", "--sig", "--docs", "--json", symbol.clone()], COMPILER_TIMEOUT_NS, false)?
     if out.timed_out { fail reject_code("tool_timeout", "compiler timed out") }
     let parsed = std.json.decode<BloodShowJson>(out.stdout) catch { _ => fail reject_code("tool_failure", "compiler output unreadable") }
-    require(parsed.ok, parsed.message)?
+    require(parsed.ok, "compiler symbol unavailable")?
     let elapsed = (std.sys.Clock.now() - started) / 1_000_000
     let s = "{\"symbol\":"
     s.push(std.json.encode(parsed.name))

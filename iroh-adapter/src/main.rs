@@ -343,8 +343,13 @@ async fn stdio(args: &[String]) -> Result<()> {
         let mut out = dispatch(&conn, &token, &protocol, message.clone()).await;
         if out.is_err() {
             // Reconnect once for reads/handshake only. Never automatically replay writes.
-            let write = message.pointer("/params/name").and_then(Value::as_str) == Some("workspace_apply");
-            if !write {
+            let read = match message.get("method").and_then(Value::as_str) {
+                Some("initialize" | "ping" | "tools/list" | "resources/list" | "resources/read" | "server/discover") => true,
+                Some("tools/call") => matches!(message.pointer("/params/name").and_then(Value::as_str),
+                    Some("workspace_list" | "workspace_read" | "workspace_history" | "workspace_search" | "workspace_diff" | "workspace_symbols" | "workspace_callers" | "workspace_diagnostics" | "agent_status" | "agent_guidance_status")),
+                _ => false,
+            };
+            if read {
                 if let Ok(fresh) = connect_peer(&ep, addr.clone(), ALPN).await {
                     conn = fresh;
                     out = dispatch(&conn, &token, &protocol, message).await;

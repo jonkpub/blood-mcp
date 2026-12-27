@@ -69,6 +69,9 @@ struct CallerArgs { name: str, path: str, revision: str = "" }
 
 pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     require(tool_allowed(rt.principal, name), "permission denied")?
+    if rt.principal.read_prefixes.len() > 0 || rt.principal.write_prefixes.len() > 0 {
+        require(name != "workspace_diff" && name != "workspace_revert" && name != "workspace_branch" && name != "workspace_changes" && name != "workspace_op_status" && name != "blood_check" && name != "check_agents_md" && name != "task_status" && name != "agent_status", "permission denied")?
+    }
     if rt.http { recheck_principal(mut rt.auth, rt.store.root, rt.principal.clone())? }
     let lock_path = join_path(rt.store.root, "bridge.lock")
     let lock = std.sys.Fs.lock_path_within(lock_path, std.time.millis(LOCK_TIMEOUT_MS)) catch { _ => fail reject("busy") }
@@ -83,14 +86,14 @@ pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str need
 }
 
 priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
-    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "intent")
+    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "intent")?
     let outcome = try { dispatch_inner(mut rt, name, arguments_raw)? } catch {
         err => {
-            audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "rejected")
+            audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "rejected")?
             fail err
         }
     }
-    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "ok")
+    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "ok")?
     outcome
 }
 
@@ -191,6 +194,12 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
         let a = std.json.decode<ApplyArgs>(raw) catch { _ => fail reject("invalid request") }
         let dry = name == "workspace_preview" || a.dry_run
         if !dry { require(has_scope(rt.principal.scopes, "blood.write"), "permission denied")? }
+        for change in a.changes {
+            require(path_ok_project(rt.store.project, change.path, true) && path_allowed(rt.principal, change.path, true) && path_allowed(rt.principal, change.path, false), "permission denied")?
+            if change.action == "rename" {
+                require(path_ok_project(rt.store.project, change.destination, true) && path_allowed(rt.principal, change.destination, true) && path_allowed(rt.principal, change.destination, false), "permission denied")?
+            }
+        }
         return apply_changes(rt.store, label, a.revision, a.changes, dry, a.idempotency_key)?
     }
     if name == "workspace_diff" {
@@ -252,7 +261,7 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
     }
     if name == "blood_show" {
         let a = std.json.decode<ShowArgs>(raw) catch { _ => fail reject("invalid request") }
-        return blood_show(a.symbol)?
+        return blood_show(a.symbol, rt.store.home)?
     }
     if name == "blood_guide" {
         let a = std.json.decode<GuideArgsTopic>(raw) catch { _ => fail reject("invalid request") }
@@ -291,9 +300,7 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
 
 priv fn task_status(store: Store, args: TaskArgs) -> str needs { std.sys.Fs, Native } fails { Rejected } {
     require(is_hex64(args.job), "invalid request")?
-    if args.cancel {
-        return cancel_job_public(store, args.job)?
-    }
+    require(!args.cancel, "permission denied")?
     let path = join_path(join_path(store.root, "jobs"), args.job)
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) catch { _ => fail reject("unknown task") }
     bytes_to_str(data)?
@@ -511,15 +518,12 @@ priv fn regex_hit(pattern: str, line: str) -> bool {
 }
 
 pub fn cached_snapshot(mut rt: Runtime, rev: str) -> Vec<FileRec> needs { std.sys.Process, Native } fails { Rejected } {
-    if rt.cache.lookup(rev) is .Some(files) { return files.clone() }
     let files = snapshot(rt.store.repo, rev)?
-    if rt.cache.len() >= 32 {
-        // Drop an arbitrary cached revision to bound memory.
-        let keys = rt.cache.keys_view()
-        if keys.len() > 0 { let _ = rt.cache.remove(keys[0].clone()) }
+    let filtered = Vec.new<FileRec>()
+    for f in files {
+        if path_ok_project(rt.store.project, f.path, false) && path_allowed(rt.principal, f.path, false) { filtered.push(f.clone()) }
     }
-    rt.cache.insert(rev.clone(), files.clone())
-    files
+    filtered
 }
 
 pub fn path_allowed(principal: Principal, path: str, edit: bool) -> bool {
