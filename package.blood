@@ -1,0 +1,31 @@
+Package {
+    name: "blood_mcp"
+    version: "3.0.0"
+    entry: "blood_mcp.main"
+    src: "src"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "psychoscript" }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+    ]
+    ffi: Ffi {
+        symbols: ["blood_mcp_*"]
+        linux: Link {
+            c_sources: ["native/host.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["crypto", "sqlite3"]
+        }
+        macos: Link {
+            c_sources: ["native/host.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["crypto", "sqlite3"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+    }
+}

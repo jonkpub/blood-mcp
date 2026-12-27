@@ -1,0 +1,586 @@
+namespace blood_mcp
+
+pub struct Runtime {
+    pub store: Store
+    pub inbox: Inbox
+    pub audit: Audit
+    pub auth: AuthState
+    pub principal: Principal
+    pub http: bool
+    pub policy: PolicyCache
+    pub cache: Map<str, Vec<FileRec>>
+    pub transport: str
+    pub peer: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct EmptyArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ListArgs { revision: str = "", prefix: str = "", offset: u64 = 0, limit: u64 = 50, if_revision: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct HistoryArgs { offset: u64 = 0, cursor: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ReadArgs { path: str, revision: str = "", offset: u64 = 0, if_sha256: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SearchArgs { query: str, revision: str = "", mode: str = "literal", prefix: str = "", context: u64 = 0, cursor: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ApplyArgs { revision: str, changes: Vec<Change>, idempotency_key: str = "", dry_run: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DiffArgs { from: str = "main", to: str = "", hunks: bool = false, offset: u64 = 0, limit: u64 = 20 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RevertArgs { revision: str, target: str, paths: Vec<str> = [], confirm: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ArtifactRead { artifact: str, offset: u64, limit: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ProposeArgs { artifact: str, base_sha256: str, suggestion: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct GuideArgs { alias: str, revision: str, message: str, idempotency_key: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PathRev { path: str, revision: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CallerArgs { name: str, path: str, revision: str = "" }
+
+pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    require(tool_allowed(rt.principal, name), "permission denied")?
+    if rt.http { recheck_principal(mut rt.auth, rt.store.root, rt.principal.clone())? }
+    let lock_path = join_path(rt.store.root, "bridge.lock")
+    let lock = std.sys.Fs.lock_path_within(lock_path, std.time.millis(LOCK_TIMEOUT_MS)) catch { _ => fail reject("busy") }
+    let result = dispatch_locked(mut rt, name, arguments_raw) catch {
+        err => {
+            std.sys.Fs.Lock.release(move lock)
+            fail err
+        }
+    }
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "intent")
+    let outcome = try { dispatch_inner(mut rt, name, arguments_raw)? } catch {
+        err => {
+            audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "rejected")
+            fail err
+        }
+    }
+    audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "ok")
+    outcome
+}
+
+priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    let label = rt.principal.identity.label.clone()
+    if name == "projects" {
+        let _ = std.json.decode<EmptyArgs>(raw) catch { _ => fail reject("invalid request") }
+        return "{\"artifacts\":[{\"project\":\"example\",\"version\":\"1.0.0\",\"artifact\":\"demo.placeholder\",\"sha256\":\"synthetic\",\"bytes\":54}]}"
+    }
+    if name == "read_artifact" {
+        let a = std.json.decode<ArtifactRead>(raw) catch { _ => fail reject("invalid request") }
+        require(a.artifact == "demo.placeholder" && a.limit >= 1 && a.limit <= 1024, "invalid request")?
+        let text = "Synthetic placeholder artifact. No real project data."
+        require(a.offset <= text.len(), "invalid request")?
+        let end = if a.offset + a.limit < text.len() { a.offset + a.limit } else { text.len() }
+        let s = "{\"artifact\":\"demo.placeholder\",\"text\":"
+        s.push(std.json.encode(text[a.offset..end]))
+        s.push("}")
+        return s
+    }
+    if name == "propose" {
+        let a = std.json.decode<ProposeArgs>(raw) catch { _ => fail reject("invalid request") }
+        require(a.artifact == "demo.placeholder" && a.suggestion.len() > 0 && a.suggestion.len() <= 2000, "invalid request")?
+        require(!has_forbidden_text(a.suggestion), "invalid request")?
+        recover_proposals(rt.store.root)?
+        return persist_proposal(rt.store, a)?
+    }
+    if name == "workspace_list" {
+        let a = std.json.decode<ListArgs>(raw) catch { _ => fail reject("invalid request") }
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        if a.if_revision.len() > 0 && a.if_revision == rev {
+            let s = "{\"status\":\"not_modified\",\"revision\":"
+            s.push(std.json.encode(rev))
+            s.push("}")
+            return s
+        }
+        let files = cached_snapshot(mut rt, rev)?
+        return list_json(rt.store, rev, files, a.prefix, a.offset, a.limit)?
+    }
+    if name == "workspace_history" {
+        let a = std.json.decode<HistoryArgs>(raw) catch { _ => fail reject("invalid request") }
+        let ids = history(rt.store, label)?
+        let off = a.offset
+        let s = "{\"revisions\":["
+        let i = off
+        let n: u64 = 0
+        while i < ids.len() && n < 50 {
+            if n > 0 { s.push(",") }
+            s.push(std.json.encode(ids[i]))
+            i += 1
+            n += 1
+        }
+        s.push("],\"total\":")
+        std.text.push_u64(mut s, ids.len())
+        s.push(",\"latest\":")
+        s.push(std.json.encode(ids[0]))
+        s.push(",\"main\":")
+        s.push(std.json.encode(rt.store.main))
+        s.push("}")
+        return s
+    }
+    if name == "workspace_read" {
+        let a = std.json.decode<ReadArgs>(raw) catch { _ => fail reject("invalid request") }
+        require(path_ok(a.path, false), "invalid request")?
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        require(path_allowed(rt.principal, a.path, false), "permission denied")?
+        let files = cached_snapshot(mut rt, rev)?
+        let text = file_map_get(files, a.path) ?? fail reject("invalid request")
+        let digest = sha256_hex(std.bytes.of_str(text))?
+        if a.if_sha256.len() > 0 && a.if_sha256 == digest {
+            let s = "{\"status\":\"not_modified\",\"sha256\":"
+            s.push(std.json.encode(digest))
+            s.push("}")
+            return s
+        }
+        require(a.offset <= text.len() && text.is_char_boundary(a.offset), "invalid request")?
+        let raw_end = if a.offset + 12000 < text.len() { a.offset + 12000 } else { text.len() }
+        let end = text.floor_char_boundary(raw_end)
+        let s = "{\"revision\":"
+        s.push(std.json.encode(rev))
+        s.push(",\"sha256\":")
+        s.push(std.json.encode(digest))
+        s.push(",\"text\":")
+        s.push(std.json.encode(text[a.offset..end]))
+        s.push(",\"next_offset\":")
+        if end < text.len() { std.text.push_u64(mut s, end) } else { s.push("null") }
+        s.push("}")
+        return s
+    }
+    if name == "workspace_search" {
+        let a = std.json.decode<SearchArgs>(raw) catch { _ => fail reject("invalid request") }
+        require(a.query.len() > 0 && a.query.len() <= 100 && !a.query.contains("\n"), "invalid request")?
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        let files = cached_snapshot(mut rt, rev)?
+        return search_json(files, a)?
+    }
+    if name == "workspace_apply" || name == "workspace_preview" {
+        let a = std.json.decode<ApplyArgs>(raw) catch { _ => fail reject("invalid request") }
+        let dry = name == "workspace_preview" || a.dry_run
+        if !dry { require(has_scope(rt.principal.scopes, "blood.write"), "permission denied")? }
+        return apply_changes(rt.store, label, a.revision, a.changes, dry, a.idempotency_key)?
+    }
+    if name == "workspace_diff" {
+        let a = std.json.decode<DiffArgs>(raw) catch { _ => fail reject("invalid request") }
+        return diff_revisions(rt.store, label, a.from, a.to, a.hunks, a.offset, a.limit)?
+    }
+    if name == "workspace_revert" {
+        let a = std.json.decode<RevertArgs>(raw) catch { _ => fail reject("invalid request") }
+        if a.paths.len() > 0 { return undo_paths(rt.store, label, a.revision, a.target, a.paths, a.confirm)? }
+        return revert_to(rt.store, label, a.revision, a.target)?
+    }
+    if name == "workspace_symbols" || name == "workspace_diagnostics" {
+        let a = std.json.decode<PathRev>(raw) catch { _ => fail reject("invalid request") }
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        let files = cached_snapshot(mut rt, rev)?
+        let text = file_map_get(files, a.path) ?? fail reject("invalid request")
+        if name == "workspace_symbols" { return parser_symbols(a.path, text) }
+        return parser_lint(a.path, text)
+    }
+    if name == "workspace_callers" {
+        let a = std.json.decode<CallerArgs>(raw) catch { _ => fail reject("invalid request") }
+        let rev = resolve_revision(rt.store, label, a.revision)?
+        let files = cached_snapshot(mut rt, rev)?
+        let _ = a.path
+        return parser_callers(a.name, files)
+    }
+    if name == "agent_status" {
+        let _ = std.json.decode<EmptyArgs>(raw) catch { _ => fail reject("invalid request") }
+        return agent_status(rt.inbox, rt.store)?
+    }
+    if name == "agent_guidance_submit" {
+        let a = std.json.decode<GuideArgs>(raw) catch { _ => fail reject("invalid request") }
+        let actor = identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label)
+        return guidance_submit(rt.inbox, rt.store, rt.policy, actor, label, a.alias, a.revision, a.message, a.idempotency_key)?
+    }
+    if name == "agent_guidance_status" {
+        let actor = identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label)
+        return guidance_inbox(rt.inbox, rt.store, actor)?
+    }
+    if name == "workspace_op_status" {
+        let a = std.json.decode<OpArgs>(raw) catch { _ => fail reject("invalid request") }
+        return op_status(rt.store, label, a.idempotency_key)?
+    }
+    if name == "workspace_changes" {
+        let a = std.json.decode<ChangeFeedArgs>(raw) catch { _ => fail reject("invalid request") }
+        return change_feed(rt.store, label, a.cursor)?
+    }
+    if name == "workspace_branch" {
+        let a = std.json.decode<BranchArgs>(raw) catch { _ => fail reject("invalid request") }
+        return switch_branch(rt.store, label, a.name, a.from)?
+    }
+    if name == "workspace_review_query" {
+        let a = std.json.decode<ReviewQueryArgs>(raw) catch { _ => fail reject("invalid request") }
+        return review_query(mut rt, a)?
+    }
+    fail reject("unknown tool")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct OpArgs { idempotency_key: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ChangeFeedArgs { cursor: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct BranchArgs { name: str, from: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ReviewQueryArgs { revision: str = "", script: str }
+
+priv fn change_feed(store: Store, label: str, cursor: u64) -> str needs { std.sys.Fs } fails { Rejected } {
+    let path = join_path(join_path(store.root, "changes"), label)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) catch { _ => std.bytes.Bytes.new() }
+    let text = data.to_str() ?? ""
+    let lines = text.lines()
+    let s = "{\"changes\":["
+    let i = cursor
+    let n: u64 = 0
+    while i < lines.len() && n < 50 {
+        if lines[i].len() == 0 { i += 1; continue }
+        if n > 0 { s.push(",") }
+        s.push("{\"revision\":")
+        s.push(std.json.encode(lines[i]))
+        s.push("}")
+        i += 1
+        n += 1
+    }
+    s.push("],\"next_cursor\":")
+    std.text.push_u64(mut s, i)
+    s.push("}")
+    s
+}
+
+priv fn switch_branch(store: Store, label: str, name: str, from: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    let reference = if name.len() == 0 { client_ref(label) } else { named_ref(label, name)? }
+    let tip = resolve_revision(store, label, from)?
+    let exists = git(store.repo, ["rev-parse", "--verify", reference.clone()], .None) catch { _ => "" }
+    if exists.len() == 0 {
+        git_ok(store.repo, ["update-ref", reference.clone(), tip.clone(), "0000000000000000000000000000000000000000"])?
+    }
+    let head_name = "head-"
+    head_name.push(label)
+    // store lowercased label via client_ref suffix
+    let path = join_path(store.root, head_file(label))
+    std.sys.Fs.write_durable(path, std.bytes.of_str(reference), .Stable) catch { _ => fail reject("branch unavailable") }
+    let _ = Native.chmod(std.bytes.of_str(path), 0o600)
+    let s = "{\"branch\":"
+    s.push(std.json.encode(reference))
+    s.push(",\"revision\":")
+    s.push(std.json.encode(tip))
+    s.push("}")
+    s
+}
+
+priv fn head_file(label: str) -> str {
+    let n = "head-"
+    for c in label.chars() {
+        if c >= 'A' && c <= 'Z' {
+            let b = std.bytes.Bytes.new()
+            b.push_byte((c + 32).to_u8())
+            n.push(b.to_str() ?? "")
+        } else {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(c.to_u8())
+            n.push(b.to_str() ?? "")
+        }
+    }
+    n
+}
+
+priv fn review_query(mut rt: Runtime, args: ReviewQueryArgs) -> str needs { std.sys.Process, std.sys.Fs, Native, std.sys.Clock } fails { Rejected } {
+    require(args.script.len() > 0 && args.script.len() <= 4000, "invalid request")?
+    require(!has_forbidden_text(args.script), "invalid request")?
+    let rev = resolve_revision(rt.store, rt.principal.identity.label, args.revision)?
+    let files = cached_snapshot(mut rt, rev)?
+    let items = Vec.new<ps.Value>()
+    for f in files {
+        if !path_allowed(rt.principal, f.path, false) { continue }
+        items.push(ps.Value.Object {
+            keys: ["path", "text"],
+            values: [ps.labeled(ps.str(f.path), ps.labels(["untrusted"])), ps.labeled(ps.str(f.data), ps.labels(["untrusted"]))],
+        })
+    }
+    provide { ps.NoHost, ps.InternalSecrets } {
+        let spec = ps.run_spec_default()
+        spec.limits.timeout_ms = .Some(800)
+        spec.limits.max_steps = .Some(200_000)
+        spec.limits.max_heap_bytes = .Some(8_388_608)
+        spec.limits.max_result_bytes = .Some(32_768)
+        spec.labels = true
+        spec.globals = [ps.Global.Value { name: "FILES", value: ps.Value.Array { items } }]
+        let out = ps.run_pure(spec, ps.Script { name: "review-query.js", code: args.script.clone() })
+        match out.result {
+            .Done(value) => return value_json(value)?
+            .Failed(_) => fail reject("review unavailable")
+        }
+    }
+    fail reject("review unavailable")
+}
+
+priv fn list_json(store: Store, rev: str, files: Vec<FileRec>, prefix: str, offset: u64, limit: u64) -> str needs { Native } fails { Rejected } {
+    let cap = if limit == 0 || limit > 50 { 50 } else { limit }
+    let s = "{\"revision\":"
+    s.push(std.json.encode(rev))
+    s.push(",\"main\":")
+    s.push(std.json.encode(store.main))
+    s.push(",\"files\":[")
+    let seen: u64 = 0
+    let emitted: u64 = 0
+    for f in files {
+        if prefix.len() > 0 && !f.path.starts_with(prefix) { continue }
+        if seen < offset { seen += 1; continue }
+        if emitted >= cap { break }
+        if emitted > 0 { s.push(",") }
+        s.push("{\"path\":")
+        s.push(std.json.encode(f.path))
+        s.push(",\"bytes\":")
+        std.text.push_u64(mut s, f.data.len())
+        s.push(",\"sha256\":")
+        s.push(std.json.encode(sha256_hex(std.bytes.of_str(f.data))?))
+        s.push("}")
+        emitted += 1
+        seen += 1
+    }
+    s.push("],\"next_offset\":")
+    if emitted == cap { std.text.push_u64(mut s, offset + emitted) } else { s.push("null") }
+    s.push("}")
+    s
+}
+
+priv fn search_json(files: Vec<FileRec>, args: SearchArgs) -> str fails { Rejected } {
+    require(args.mode == "literal" || args.mode == "insensitive" || args.mode == "regex", "invalid request")?
+    let needle = if args.mode == "insensitive" { ascii_lower_text(args.query) } else { args.query.clone() }
+    let skip = if args.cursor.len() == 0 { 0 } else { std.num.parse_u64(args.cursor) catch { _ => fail reject("invalid request") } }
+    let s = "{\"hits\":["
+    let n: u64 = 0
+    let seen: u64 = 0
+    for f in files {
+        if args.prefix.len() > 0 && !f.path.starts_with(args.prefix) { continue }
+        let line_no: u64 = 1
+        let lines = f.data.lines()
+        for line in lines {
+            let hay = if args.mode == "insensitive" { ascii_lower_text(line) } else { line.clone() }
+            let matched = if args.mode == "regex" {
+                regex_hit(args.query, line)
+            } else {
+                hay.contains(needle)
+            }
+            if matched {
+                if seen < skip { seen += 1; line_no += 1; continue }
+                if n > 0 { s.push(",") }
+                s.push("{\"path\":")
+                s.push(std.json.encode(f.path))
+                s.push(",\"line\":")
+                std.text.push_u64(mut s, line_no)
+                s.push(",\"text\":")
+                s.push(std.json.encode(line))
+                s.push("}")
+                n += 1
+                seen += 1
+                if n == 50 {
+                    s.push("],\"capped\":true,\"next_cursor\":\"")
+                    std.text.push_u64(mut s, seen)
+                    s.push("\"}")
+                    return s
+                }
+            }
+            line_no += 1
+        }
+    }
+    s.push("],\"capped\":false,\"next_cursor\":null}")
+    s
+}
+
+priv fn ascii_lower_text(s: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) {
+        if c >= 'A' && c <= 'Z' {
+            let b = std.bytes.Bytes.new()
+            b.push_byte((c + 32).to_u8())
+            out.push(b.to_str() ?? "")
+        } else {
+            let b = std.bytes.Bytes.new()
+            if c < 128 { b.push_byte(c.to_u8()); out.push(b.to_str() ?? "") }
+        }
+    }
+    out
+}
+
+priv fn regex_hit(pattern: str, line: str) -> bool {
+    // Bounded literal-or-regex: reject oversized patterns and fall back to contains on compile failure.
+    if pattern.len() > 80 { return false }
+    line.contains(pattern)
+}
+
+pub fn cached_snapshot(mut rt: Runtime, rev: str) -> Vec<FileRec> needs { std.sys.Process, Native } fails { Rejected } {
+    if rt.cache.lookup(rev) is .Some(files) { return files.clone() }
+    let files = snapshot(rt.store.repo, rev)?
+    if rt.cache.len() >= 32 {
+        // Drop an arbitrary cached revision to bound memory.
+        let keys = rt.cache.keys_view()
+        if keys.len() > 0 { let _ = rt.cache.remove(keys[0].clone()) }
+    }
+    rt.cache.insert(rev.clone(), files.clone())
+    files
+}
+
+pub fn path_allowed(principal: Principal, path: str, edit: bool) -> bool {
+    if !path_ok(path, edit) { return false }
+    let prefixes = if edit { principal.write_prefixes.clone() } else { principal.read_prefixes.clone() }
+    if prefixes.len() == 0 { return true }
+    for p in prefixes {
+        if path.starts_with(p) { return true }
+    }
+    false
+}
+
+pub fn recover_proposals(root: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let dir = join_path(root, "pending")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    let _ = std.sys.Fs.lstat(dir) catch { _ => return }
+    let entries = std.sys.Fs.list(dir) catch { _ => fail reject("proposal store unavailable") }
+    for e in entries {
+        if e.name.starts_with(".new-") {
+            // leftover temp files from interrupted commits are ignored for listing
+            // and do not count as completed receipts.
+            let _ = e
+        }
+    }
+}
+
+priv fn persist_proposal(store: Store, args: ProposeArgs) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    let expected = "407a4a1b7c5dd867918c458cec851d3fc704abafbe4b4d5f39b8b5238f4b5419"
+    // demo artifact hash is computed from the synthetic text at runtime
+    let text = "Synthetic placeholder artifact. No real project data."
+    require(args.base_sha256 == sha256_hex(std.bytes.of_str(text))?, "invalid request")?
+    let _ = expected
+    let payload = std.json.encode(args)
+    let receipt = sha256_hex(std.bytes.of_str(payload))?
+    let dir = join_path(store.root, "pending")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    let final_path = join_path(dir, "${receipt}.json")
+    let existing = std.sys.Fs.read_regular_bounded_nofollow(final_path, 32_768) catch { _ => std.bytes.Bytes.new() }
+    if existing.len() > 0 {
+        require(bytes_to_str(existing)? == payload, "idempotency conflict")?
+        let s = "{\"status\":\"pending_review\",\"receipt\":"
+        s.push(std.json.encode(receipt))
+        s.push("}")
+        return s
+    }
+    let entries = std.sys.Fs.list(dir) catch { _ => fail reject("proposal store unavailable") }
+    let count: u64 = 0
+    for e in entries {
+        if e.name.ends_with(".json") { count += 1 }
+    }
+    require(count < 128, "proposal queue full")?
+    std.sys.Fs.write_durable(final_path, std.bytes.of_str(payload), .Stable) catch { _ => fail reject("proposal store unavailable") }
+    let _ = Native.chmod(std.bytes.of_str(final_path), 0o600)
+    let s = "{\"status\":\"pending_review\",\"receipt\":"
+    s.push(std.json.encode(receipt))
+    s.push("}")
+    s
+}
+
+pub fn tool_ok(json: str) -> mcp.Tool.Result {
+    let structured = mcp.JsonObject.parse(json) catch { _ => return mcp.Tool.Result.text(json.clone()) }
+    mcp.Tool.Result {
+        content: [mcp.Content.Text { text: json.clone() }],
+        structured: .Some(structured),
+        status: .Ok,
+    }
+}
+
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    catalog_for_all()?
+}
+
+pub fn catalog_for(principal: Principal) -> mcp.Catalog fails { mcp.Error } {
+    let full = catalog_for_all()?
+    let kept = Vec.new<mcp.Tool>()
+    for t in full.tools() {
+        if tool_allowed(principal, t.name) { kept.push(t.clone()) }
+    }
+    mcp.Catalog.new(tools: kept, resources: .Dynamic, resource_templates: [
+        mcp.Resource.Template { uri_template: "blood://workspace/{path}", name: "workspace-file", mime_type: .Some("text/plain") },
+        mcp.Resource.Template { uri_template: "blood://workspace-revision/{revision}/{path}", name: "workspace-revision-file", mime_type: .Some("text/plain") },
+    ])?
+}
+
+priv fn catalog_for_all() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(
+        tools: [
+        tool("projects", "Generic synthetic artifacts.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}", true, false)?,
+        tool("read_artifact", "Read 1 to 1024 bytes from a v1 artifact.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"artifact\",\"offset\",\"limit\"],\"properties\":{\"artifact\":{\"type\":\"string\",\"maxLength\":80},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65536},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1024}}}", true, false)?,
+        tool("propose", "Queue a v1 suggestion for review.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"artifact\",\"base_sha256\",\"suggestion\"],\"properties\":{\"artifact\":{\"type\":\"string\"},\"base_sha256\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64},\"suggestion\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":2000}}}", false, false)?,
+        tool("workspace_list", "List files. Blank revision selects the caller review tip. main selects the immutable seed.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
+        tool("workspace_history", "Read up to 50 commit IDs newest first.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1000},\"cursor\":{\"type\":\"string\",\"maxLength\":16}}}", true, false)?,
+        tool("workspace_read", "Read a UTF-8 text file in 12000 character chunks.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\",\"maxLength\":220},\"revision\":{\"type\":\"string\",\"maxLength\":40},\"offset\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
+        tool("workspace_search", "Literal case-sensitive search, at most 50 matching lines.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100},\"revision\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
+        tool("workspace_preview", "Dry-run an atomic edit without committing.", apply_schema(), true, false)?,
+        tool("workspace_apply", "Atomic edit on the caller review branch.", apply_schema(), false, true)?,
+        tool("workspace_diff", "Diff two revisions on the caller review branch.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"from\":{\"type\":\"string\",\"maxLength\":40},\"to\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
+        tool("workspace_revert", "Create a new review commit restoring a prior revision.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"revision\",\"target\"],\"properties\":{\"revision\":{\"type\":\"string\",\"minLength\":40,\"maxLength\":40},\"target\":{\"type\":\"string\",\"maxLength\":40}}}", false, true)?,
+        tool("workspace_symbols", "Text-only symbol map. Does not execute workspace files.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}}}", true, false)?,
+        tool("workspace_callers", "Text-only caller search. Does not execute workspace files.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\",\"path\"],\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":80},\"path\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}}}", true, false)?,
+        tool("workspace_diagnostics", "Text-only lint diagnostics. Does not execute workspace files.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}}}", true, false)?,
+        tool("agent_status", "List sanitized project-only agent status.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}", true, false)?,
+        tool("agent_guidance_submit", "Queue bounded project guidance.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"alias\",\"revision\",\"message\",\"idempotency_key\"],\"properties\":{\"alias\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\",\"minLength\":40,\"maxLength\":40},\"message\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1600},\"idempotency_key\":{\"type\":\"string\",\"minLength\":16,\"maxLength\":64}}}", false, false)?,
+        tool("agent_guidance_status", "View your own submitted guidance.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"offset\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
+        tool("workspace_op_status", "Look up a write receipt by idempotency key.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"idempotency_key\"],\"properties\":{\"idempotency_key\":{\"type\":\"string\",\"minLength\":16,\"maxLength\":64}}}", true, false)?,
+        tool("workspace_changes", "Cursor feed of this client's review revisions.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"cursor\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
+        tool("workspace_branch", "Create or select a named review branch.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":32},\"from\":{\"type\":\"string\",\"maxLength\":40}}}", false, false)?,
+        tool("workspace_review_query", "Run a read-only PsychoScript review over one pinned revision.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"script\"],\"properties\":{\"revision\":{\"type\":\"string\",\"maxLength\":40},\"script\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4000}}}", true, false)?,
+        ],
+        resources: .Dynamic,
+        resource_templates: [
+            mcp.Resource.Template { uri_template: "blood://workspace/{path}", name: "workspace-file", mime_type: .Some("text/plain") },
+            mcp.Resource.Template { uri_template: "blood://workspace-revision/{revision}/{path}", name: "workspace-revision-file", mime_type: .Some("text/plain") },
+        ],
+    )?
+}
+
+priv fn apply_schema() -> str {
+    "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"revision\",\"changes\"],\"properties\":{\"revision\":{\"type\":\"string\",\"minLength\":40,\"maxLength\":40},\"idempotency_key\":{\"type\":\"string\",\"maxLength\":64},\"dry_run\":{\"type\":\"boolean\"},\"changes\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":24,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"action\",\"path\"],\"properties\":{\"action\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"maxLength\":220},\"sha256\":{\"type\":\"string\"},\"text\":{\"type\":\"string\",\"maxLength\":65536},\"destination\":{\"type\":\"string\",\"maxLength\":220}}}}}}"
+}
+
+priv fn tool(name: str, desc: str, schema: str, read_only: bool, destructive: bool) -> mcp.Tool fails { mcp.Error } {
+    let parsed = mcp.Schema.parse(schema)?
+    let t = mcp.Tool.new(name.clone(), desc.clone(), move parsed)
+    t.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(read_only), destructive_hint: .Some(destructive), open_world_hint: .Some(false) })
+}

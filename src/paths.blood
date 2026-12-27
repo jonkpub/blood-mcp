@@ -1,0 +1,72 @@
+namespace blood_mcp
+
+pub fn path_ok(path: str, edit: bool) -> bool {
+    if path.len() < 3 || path.len() > 220 { return false }
+    let parts = path.split("/")
+    if parts.len() < 2 || parts.len() > 10 { return false }
+    let root = parts[0]
+    let allowed = root == "research" || root == "experiments" || root == "components" || (!edit && root == "baseline")
+    if !allowed { return false }
+    for x in parts {
+        if !component_ok(x) { return false }
+        let lower = ascii_lower(x)
+        if forbidden_name(lower) { return false }
+    }
+    allowed_suffix(parts[parts.len() - 1])
+}
+
+priv fn component_ok(x: str) -> bool {
+    if x.len() == 0 || x.len() > 80 { return false }
+    if x.ends_with(".") || x.contains("..") { return false }
+    let i: u64 = 0
+    for c in std.text.chars(x) {
+        let first = i == 0
+        let alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        let extra = c == '.' || c == '_' || c == '-'
+        if first && !alnum { return false }
+        if !first && !(alnum || extra) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) {
+        if c >= 'A' && c <= 'Z' {
+            out.push(char_str(c + 32))
+        } else {
+            out.push(char_str(c))
+        }
+    }
+    out
+}
+
+priv fn char_str(c: u32) -> str {
+    // Paths are ASCII by construction after component_ok.
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c.to_u8())
+    b.to_str() ?? ""
+}
+
+priv fn forbidden_name(lower: str) -> bool {
+    lower == "node_modules" || lower == "data" || lower == "weights" || lower == "models" || lower == "compiler" || lower == "private" || lower == "credentials" || lower == "secrets" || lower == "labels.json" || lower == "private.json"
+}
+
+priv fn allowed_suffix(name: str) -> bool {
+    name.ends_with(".blood") || name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".ts") || name.ends_with(".py") || name.ends_with(".css") || name.ends_with(".html") || name.ends_with(".md") || name.ends_with(".json") || name.ends_with(".txt") || name.ends_with(".in") || name.ends_with(".sh") || name.ends_with(".toml") || name.ends_with("-LICENSE")
+}
+
+pub fn has_forbidden_text(s: str) -> bool {
+    for c in std.text.chars(s) {
+        if c == 0 { return true }
+        if c < 32 && c != '\n' && c != '\t' { return true }
+        if c == 127 { return true }
+        if c == 0x200E || c == 0x200F { return true }
+        if c >= 0x202A && c <= 0x202E { return true }
+        if c >= 0x2066 && c <= 0x2069 { return true }
+        if c >= 0x2060 && c <= 0x2064 { return true }
+        if c == 0xFEFF { return true }
+    }
+    false
+}

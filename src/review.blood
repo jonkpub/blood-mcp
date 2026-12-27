@@ -1,0 +1,148 @@
+namespace blood_mcp
+
+pub fn parser_symbols(path: str, text: str) -> str {
+    let lang = lang_for(path)
+    let lexer = syntax.start(lang)
+    let s = "{\"symbols\":["
+    let n: u64 = 0
+    let line_no: u64 = 1
+    let lines = text.lines()
+    for line in lines {
+        let spans = Vec.new<syntax.Span>()
+        syntax.lex_line(mut lexer, line, mut spans)
+        let code = code_only(line, spans)
+        if symbol_name(code) is .Some(found) {
+            if n > 0 { s.push(",") }
+            s.push("{\"path\":")
+            s.push(std.json.encode(path))
+            s.push(",\"line\":")
+            std.text.push_u64(mut s, line_no)
+            s.push(",\"kind\":")
+            s.push(std.json.encode(found.0))
+            s.push(",\"name\":")
+            s.push(std.json.encode(found.1))
+            s.push("}")
+            n += 1
+            if n == 200 { break }
+        }
+        line_no += 1
+    }
+    s.push("],\"executed\":false}")
+    s
+}
+
+pub fn parser_callers(name: str, files: Vec<FileRec>) -> str {
+    let s = "{\"callers\":["
+    let n: u64 = 0
+    for f in files {
+        let lang = lang_for(f.path)
+        let lexer = syntax.start(lang)
+        let line_no: u64 = 1
+        for line in f.data.lines() {
+            let spans = Vec.new<syntax.Span>()
+            syntax.lex_line(mut lexer, line, mut spans)
+            let code = code_only(line, spans)
+            if code.contains(name) {
+                if n > 0 { s.push(",") }
+                s.push("{\"path\":")
+                s.push(std.json.encode(f.path))
+                s.push(",\"line\":")
+                std.text.push_u64(mut s, line_no)
+                s.push(",\"excerpt\":")
+                let excerpt = if line.len() > 160 { line[0..line.floor_char_boundary(160)].clone() } else { line.clone() }
+                s.push(std.json.encode(excerpt))
+                s.push("}")
+                n += 1
+                if n == 50 {
+                    s.push("],\"executed\":false,\"capped\":true}")
+                    return s
+                }
+            }
+            line_no += 1
+        }
+    }
+    s.push("],\"executed\":false,\"capped\":false}")
+    s
+}
+
+pub fn parser_lint(path: str, text: str) -> str {
+    let findings = Vec.new<str>()
+    let line_no: u64 = 1
+    for line in text.lines() {
+        if line.contains("\t") {
+            findings.push(finding(path, line_no, "tab character"))
+        }
+        if line.len() > 120 {
+            findings.push(finding(path, line_no, "line longer than 120"))
+        }
+        if looks_secret(line) {
+            findings.push(finding(path, line_no, "possible secret material"))
+        }
+        if findings.len() == 50 { break }
+        line_no += 1
+    }
+    let s = "{\"diagnostics\":["
+    for i in 0..findings.len() {
+        if i > 0 { s.push(",") }
+        s.push(findings[i])
+    }
+    s.push("],\"executed\":false,\"note\":\"Parser-based text review; the bridge never executes workspace files.\"}")
+    s
+}
+
+priv fn finding(path: str, line: u64, message: str) -> str {
+    let s = "{\"path\":"
+    s.push(std.json.encode(path))
+    s.push(",\"line\":")
+    std.text.push_u64(mut s, line)
+    s.push(",\"message\":")
+    s.push(std.json.encode(message))
+    s.push("}")
+    s
+}
+
+priv fn looks_secret(line: str) -> bool {
+    let lower = std.text.lower(line)
+    lower.contains("begin private key") || lower.contains("api_key") || lower.contains("bearer ")
+}
+
+priv fn lang_for(path: str) -> str {
+    if path.ends_with(".blood") { return "blood" }
+    if path.ends_with(".py") { return "python" }
+    if path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".ts") { return "javascript" }
+    "plain"
+}
+
+priv fn code_only(line: str, spans: Vec<syntax.Span>) -> str {
+    let out = ""
+    for span in spans {
+        if span.tone is .Comment || span.tone is .StringLit { continue }
+        if span.end <= line.len() && span.start <= span.end {
+            out.push(line[span.start..span.end])
+        }
+    }
+    if spans.len() == 0 { return line.clone() }
+    out
+}
+
+priv fn symbol_name(code: str) -> Option<(str, str)> {
+    let trimmed = code.trim()
+    let words = trimmed.split(" ")
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i]
+        if w == "fn" || w == "struct" || w == "enum" || w == "service" || w == "layer" || w == "function" || w == "def" {
+            if i + 1 < words.len() {
+                let name = strip_sig(words[i + 1])
+                if name.len() > 0 { return .Some((w.clone(), name)) }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_sig(raw: str) -> str {
+    let cut = raw.find("(") catch { _ => raw.len() }
+    raw[0..cut].clone()
+}

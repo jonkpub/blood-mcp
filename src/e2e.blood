@@ -1,0 +1,548 @@
+namespace blood_mcp
+
+pub fn run_e2e(root: str, bin: str, iroh: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc, Native } {
+    let state = std.os.temp_dir(std.sys.temp_dir(), "blood-e2e") catch { _ => return fail_msg("temp dir") }
+    let _ = Native.chmod(std.bytes.of_str(state), 0o700)
+    if setup_state(state, root, bin) != 0 { return 1 }
+    if smoke_stdio(state, root, bin) != 0 { return 1 }
+    if exercise_stdio(state, root, bin) != 0 { return 1 }
+    let token = mint(state, "client-a", "user-a", "blood.read blood.write", "e2e-jti", 300, "https://project.example.invalid/mcp") catch { _ => return fail_msg("token") }
+    if exercise_http(state, root, bin, token) != 0 { return 1 }
+    if iroh.len() > 0 {
+        if exercise_iroh(state, root, bin, iroh, token) != 0 { return 1 }
+        if verify_iroh_scopes(state, root, bin, iroh) != 0 { return 1 }
+    }
+    if broker_check(state, iroh) != 0 { return 1 }
+    let audit = audit_verify_state(state, root) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
+    std.sys.Stdio.write_out(audit) ?? ()
+    std.sys.Stdio.write_out("\nPASS e2e\n") ?? ()
+    0
+}
+
+priv fn fail_msg(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    1
+}
+
+priv fn setup_state(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native } {
+    if run_ok(bin, ["init", state.clone()], root, "") != 0 { return fail_msg("init") }
+    let priv_path = join_path(state, "issuer.key")
+    let pub_path = join_path(state, "public.pem")
+    if Native.rsa_keygen(std.bytes.of_str(priv_path), std.bytes.of_str(pub_path)) != 0 { return fail_msg("keygen") }
+    let oauth = "{\"issuer\":\"https://issuer.example.invalid/\",\"resource\":\"https://project.example.invalid/mcp\",\"clients\":[{\"label\":\"ClientA\",\"subject\":\"user-a\",\"client_id\":\"client-a\",\"scopes\":[\"blood.read\",\"blood.write\"]},{\"label\":\"ClientB\",\"subject\":\"user-b\",\"client_id\":\"client-b\",\"scopes\":[\"blood.read\"]}],\"keys\":[{\"kid\":\"k1\",\"pem\":\"public.pem\"}]}"
+    write_private(join_path(state, "oauth.json"), oauth)
+    write_private(join_path(state, "revoked.txt"), "")
+    0
+}
+
+priv fn write_private(path: str, text: str) needs { std.sys.Fs, Native } {
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable) ?? ()
+    let _ = Native.chmod(std.bytes.of_str(path), 0o600)
+}
+
+priv fn mint(state: str, client: str, sub: str, scope: str, jti: str, lifetime: i64, aud: str) -> str needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    let pem = std.sys.Fs.read_regular_bounded_nofollow(join_path(state, "issuer.key"), 8192) catch { _ => fail reject("key") }
+    let now = wall_seconds()
+    let header = b64url_str("{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":\"k1\"}")
+    let claims = "{\"iss\":\"https://issuer.example.invalid/\",\"aud\":"
+    claims.push(std.json.encode(aud))
+    claims.push(",\"sub\":")
+    claims.push(std.json.encode(sub))
+    claims.push(",\"client_id\":")
+    claims.push(std.json.encode(client))
+    claims.push(",\"jti\":")
+    claims.push(std.json.encode(jti))
+    claims.push(",\"iat\":")
+    std.text.push_i64(mut claims, now)
+    claims.push(",\"exp\":")
+    std.text.push_i64(mut claims, now + lifetime)
+    claims.push(",\"scope\":")
+    claims.push(std.json.encode(scope))
+    claims.push("}")
+    let payload = b64url_str(claims)
+    let msg = header.clone()
+    msg.push(".")
+    msg.push(payload)
+    let sig = std.bytes.Bytes.zeroed(512)
+    let slice = sig.slice_mut(0, 512)
+    let n = Native.rs256_sign(pem.view_of(), std.bytes.of_str(msg), mut slice)
+    require(n > 0, "sign")?
+    let token = msg.clone()
+    token.push(".")
+    token.push(b64url_bytes(slice[0..n.to_u64()]))
+    token
+}
+
+priv fn b64url_str(text: str) -> str {
+    b64url_bytes(std.bytes.of_str(text))
+}
+
+priv fn b64url_bytes(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+priv fn run_ok(bin: str, args: Vec<str>, home: str, unix: str) -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env = Vec.new<str>()
+    let home_env = "BLOOD_MCP_HOME="
+    home_env.push(home)
+    env.push(home_env)
+    if unix.len() > 0 {
+        let u = "BLOOD_MCP_UNIX="
+        u.push(unix)
+        env.push(u)
+    }
+    cmd.env = .Some(env)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let out = std.sys.Process.run(cmd) catch { _ => return 1 }
+    match out.status {
+        .Code(0) => 0
+        _ => 1
+    }
+}
+
+priv fn spawn_stdio(bin: str, args: Vec<str>, home: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env = "BLOOD_MCP_HOME="
+    env.push(home)
+    cmd.env = .Some([env])
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn notify(mut child: std.sys.IoChild, line: str) needs { std.sys.Process } fails { Rejected } {
+    let msg = line.clone()
+    msg.push("\n")
+    child.write_all(std.bytes.of_str(msg)) catch { _ => fail reject("stdio write") }
+}
+
+priv fn rpc(mut child: std.sys.IoChild, line: str) -> str needs { std.sys.Process } fails { Rejected } {
+    let msg = line.clone()
+    msg.push("\n")
+    child.write_all(std.bytes.of_str(msg)) catch { _ => fail reject("stdio write") }
+    read_line(mut child)?
+}
+
+priv fn read_line(mut child: std.sys.IoChild) -> str needs { std.sys.Process } fails { Rejected } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_within(mut buf, 20_000_000_000) catch { _ => fail reject("stdio read") }
+        if n == 0 { fail reject("stdio eof") }
+        let text = buf.to_str() ?? ""
+        if text.contains("\n") {
+            let at = text.find("\n") catch { _ => text.len() }
+            return text[0..at].clone()
+        }
+    }
+    ""
+}
+
+priv fn smoke_stdio(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA"], root) catch { _ => return fail_msg("stdio spawn") }
+    let init = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ci\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("init") } }
+    if !init.contains("\"result\"") { child.abort(); return fail_msg("initialize") }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("initialized") } }
+    let tools = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") catch { _ => { child.abort(); return fail_msg("tools") } }
+    if !tools.contains("workspace_list") || tools.contains("workspace_apply") { child.abort(); return fail_msg("read-only catalog") }
+    let listed = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_list\",\"arguments\":{\"revision\":\"main\"}}}") catch { _ => { child.abort(); return fail_msg("list") } }
+    if !listed.contains("baseline/placeholder.md") { child.abort(); return fail_msg("seed list") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => return fail_msg("close") }
+    std.sys.Stdio.write_out("PASS stdio smoke\n") ?? ()
+    0
+}
+
+
+priv fn exercise_stdio(state: str, root: str, bin: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let child = spawn_stdio(bin, ["stdio", state.clone(), "--client", "ClientA", "--allow-write"], root) catch { _ => return fail_msg("stdio") }
+    let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); return fail_msg("stdio init") } }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); return fail_msg("stdio ready") } }
+    if !call_ok(mut child, "workspace_list", "{}") { child.abort(); return fail_msg("stdio list") }
+    if !call_ok(mut child, "workspace_read", "{\"path\":\"baseline/placeholder.md\"}") { child.abort(); return fail_msg("stdio read") }
+    if !call_ok(mut child, "workspace_search", "{\"query\":\"synthetic\",\"mode\":\"insensitive\"}") { child.abort(); return fail_msg("stdio search") }
+    if !call_ok(mut child, "workspace_symbols", "{\"path\":\"baseline/placeholder.md\"}") { child.abort(); return fail_msg("stdio symbols") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => return fail_msg("close") }
+    std.sys.Stdio.write_out("PASS stdio list/read/search/symbols\n") ?? ()
+    0
+}
+
+priv fn call_ok(mut child: std.sys.IoChild, name: str, args: str) -> bool needs { std.sys.Process } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":"
+    req.push(std.json.encode(name))
+    req.push(",\"arguments\":")
+    req.push(args)
+    req.push("}}")
+    let reply = rpc(mut child, req) catch { _ => return false }
+    reply.contains("\"result\"") && !reply.contains("\"isError\":true")
+}
+
+priv fn exercise_http(state: str, root: str, bin: str, token: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native } {
+    let port: u16 = 18731
+    let server = spawn_http(bin, state, root, port, "") catch { _ => return fail_msg("http spawn") }
+    if !wait_port(port) { server.abort(); return fail_msg("http start") }
+    // A slow partial request must not block a second client.
+    let slow = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => { server.abort(); return fail_msg("slow connect") } }
+    std.sys.Net.send(slow, std.bytes.of_str("POST /mcp HTTP/1.1\r\nHost: project.example.invalid\r\nContent-Length: 40\r\n\r\n")) ?? ()
+    let meta = http_get(port, "/.well-known/oauth-protected-resource/mcp")
+    if !meta.contains("200") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("concurrent metadata") }
+    let unauth = http_post(port, "", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+    if !unauth.contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("auth before body") }
+    if !http_tool(port, token, "workspace_list", "{}").contains("baseline/placeholder.md") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("http list") }
+    if !http_tool(port, token, "workspace_search", "{\"query\":\"synthetic\",\"mode\":\"insensitive\"}").contains("hits") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("http search") }
+    let discover = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")
+    if !discover.contains("result") && !discover.contains("error") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("discover") }
+    let resources = http_post(port, token, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\",\"params\":{}}")
+    if !resources.contains("result") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("resources") }
+    let bad_aud = mint(state, "client-a", "user-a", "blood.read", "bad-aud", 300, "https://wrong.example.invalid/mcp") catch { _ => "" }
+    if !http_post(port, bad_aud, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("audience") }
+    let readonly = mint(state, "client-b", "user-b", "blood.read", "ro", 300, "https://project.example.invalid/mcp") catch { _ => "" }
+    let denied = http_tool(port, readonly, "workspace_apply", "{\"revision\":\"0000000000000000000000000000000000000000\",\"changes\":[{\"action\":\"create\",\"path\":\"experiments/no.txt\",\"text\":\"x\"}]}")
+    if !denied.contains("unknown tool") && !denied.contains("permission denied") && !denied.contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("read-only ceiling") }
+    let elevated = mint(state, "client-b", "user-b", "blood.read blood.write", "over", 300, "https://project.example.invalid/mcp") catch { _ => "" }
+    if !http_post(port, elevated, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("scope ceiling") }
+    let wildcard = mint(state, "client-a", "user-a", "blood.read *", "wild", 300, "https://project.example.invalid/mcp") catch { _ => "" }
+    if !http_post(port, wildcard, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}").contains("401") { std.sys.Net.close_quiet(move slow); server.abort(); return fail_msg("wildcard") }
+    std.sys.Net.close_quiet(move slow)
+    server.abort()
+    std.sys.Stdio.write_out("PASS http concurrent auth scopes discover resources\n") ?? ()
+    0
+}
+
+priv fn spawn_http(bin: str, state: str, home: str, port: u16, unix: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "http")
+    std.sys.arg(mut cmd, state)
+    std.sys.arg(mut cmd, "--port")
+    let p = ""
+    std.text.push_u64(mut p, port.to_u64())
+    std.sys.arg(mut cmd, p)
+    let env = Vec.new<str>()
+    let h = "BLOOD_MCP_HOME="
+    h.push(home)
+    env.push(h)
+    if unix.len() > 0 {
+        let u = "BLOOD_MCP_UNIX="
+        u.push(unix)
+        env.push(u)
+    }
+    cmd.env = .Some(env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn wait_port(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let i: u64 = 0
+    while i < 50 {
+        let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            err => {
+                let _ = err
+                std.sys.Clock.sleep(std.time.millis(50))
+                i += 1
+                continue
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+        return true
+        std.sys.Clock.sleep(std.time.millis(50))
+        i += 1
+    }
+    false
+}
+
+priv fn http_get(port: u16, path: str) -> str needs { std.sys.Net } {
+    let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return "" }
+    let req = "GET "
+    req.push(path)
+    req.push(" HTTP/1.1\r\nHost: project.example.invalid\r\n\r\n")
+    std.sys.Net.send(conn, std.bytes.of_str(req)) ?? ()
+    let body = read_http(conn)
+    std.sys.Net.close_quiet(move conn)
+    body
+}
+
+priv fn http_post(port: u16, token: str, payload: str) -> str needs { std.sys.Net } {
+    let conn = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => return "" }
+    let req = "POST /mcp HTTP/1.1\r\nHost: project.example.invalid\r\nContent-Type: application/json\r\nContent-Length: "
+    std.text.push_u64(mut req, payload.len())
+    req.push("\r\n")
+    if token.len() > 0 {
+        req.push("Authorization: Bearer ")
+        req.push(token)
+        req.push("\r\n")
+    }
+    req.push("\r\n")
+    req.push(payload)
+    std.sys.Net.send(conn, std.bytes.of_str(req)) ?? ()
+    let body = read_http(conn)
+    std.sys.Net.close_quiet(move conn)
+    body
+}
+
+priv fn http_tool(port: u16, token: str, name: str, args: str) -> str needs { std.sys.Net } {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":"
+    payload.push(std.json.encode(name))
+    payload.push(",\"arguments\":")
+    payload.push(args)
+    payload.push("}}")
+    http_post(port, token, payload)
+}
+
+priv fn read_http(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(conn, mut buf, 65536) catch { _ => break }
+        if n == 0 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn exercise_iroh(state: str, root: str, bin: str, iroh: str, token: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native } {
+    let sock = join_path(state, "backend.sock")
+    let server = spawn_http(bin, state, root, 18732, sock) catch { _ => return fail_msg("iroh backend") }
+    let i: u64 = 0
+    while i < 50 && !(std.sys.Fs.exists(sock) catch { _ => false }) {
+        std.sys.Clock.sleep(std.time.millis(50))
+        i += 1
+    }
+    let server_key = join_path(state, "server.key")
+    let peer_key = join_path(state, "peer.key")
+    let rogue_key = join_path(state, "rogue.key")
+    if run_plain(iroh, ["keygen", server_key.clone()]) != 0 { server.abort(); return fail_msg("server key") }
+    if run_plain(iroh, ["keygen", peer_key.clone()]) != 0 { server.abort(); return fail_msg("peer key") }
+    if run_plain(iroh, ["keygen", rogue_key]) != 0 { server.abort(); return fail_msg("rogue key") }
+    let peers = join_path(state, "peers.json")
+    write_private(peers, "{\"peers\":[]}")
+    let relay = spawn_iroh_serve(iroh, server_key, peers.clone(), sock.clone()) catch { _ => { server.abort(); return fail_msg("serve") } }
+    let addr = read_line(mut relay) catch { _ => { relay.abort(); server.abort(); return fail_msg("serve addr") } }
+    let addrfile = join_path(state, "server.json")
+    write_private(addrfile, addr)
+    let ticket = capture(iroh, ["pair", state.clone(), "client-a", "ClientA"]) catch { _ => { relay.abort(); server.abort(); return fail_msg("pair") } }
+    let ticket_file = join_path(state, "ticket")
+    write_private(ticket_file, ticket.trim())
+    let server_id = json_field(addr, "id")
+    if run_plain(iroh, ["enroll", peer_key.clone(), addrfile.clone(), server_id.clone(), ticket_file, "local"]) != 0 { relay.abort(); server.abort(); return fail_msg("enroll") }
+    let tok = join_path(state, "access.token")
+    write_private(tok, token)
+    // Wrong pinned server id must fail before MCP.
+    if run_plain(iroh, ["stdio", peer_key.clone(), addrfile.clone(), "00", tok.clone(), "local"]) == 0 { relay.abort(); server.abort(); return fail_msg("server pin") }
+    let child = spawn_stdio(iroh, ["stdio", peer_key.clone(), addrfile.clone(), server_id.clone(), tok.clone(), "local"], root) catch { _ => { relay.abort(); server.abort(); return fail_msg("iroh stdio") } }
+    let init = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("iroh init") } }
+    if !init.contains("\"result\"") { child.abort(); relay.abort(); server.abort(); return fail_msg("iroh initialize") }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("initialized") } }
+    if !call_ok(mut child, "workspace_list", "{}") { child.abort(); relay.abort(); server.abort(); return fail_msg("iroh list") }
+    let resources = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\",\"params\":{}}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("resources") } }
+    if !resources.contains("\"result\"") { child.abort(); relay.abort(); server.abort(); return fail_msg("iroh resources") }
+    let discover = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("discover") } }
+    if !discover.contains("result") && !discover.contains("error") { child.abort(); relay.abort(); server.abort(); return fail_msg("iroh discover") }
+    let again = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{}}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("reuse") } }
+    if !again.contains("\"result\"") { child.abort(); relay.abort(); server.abort(); return fail_msg("connection reuse") }
+    write_private(peers, "{\"peers\":[]}")
+    std.sys.Clock.sleep(std.time.millis(1000))
+    let revoked = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{}}") catch { _ => "" }
+    if !revoked.contains("error") { child.abort(); relay.abort(); server.abort(); return fail_msg("revocation teardown") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => { relay.abort(); server.abort(); return fail_msg("close") } }
+    relay.abort()
+    server.abort()
+    std.sys.Stdio.write_out("PASS iroh pairing reuse resources discover revocation\n") ?? ()
+    0
+}
+
+priv fn verify_iroh_scopes(state: str, root: str, bin: str, iroh: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    // Re-pair after the previous revocation cleared peers.json.
+    let sock = join_path(state, "backend.sock")
+    let server = spawn_http(bin, state, root, 18733, sock) catch { _ => return fail_msg("scope backend") }
+    let i: u64 = 0
+    while i < 50 && !(std.sys.Fs.exists(sock) catch { _ => false }) {
+        std.sys.Clock.sleep(std.time.millis(50))
+        i += 1
+    }
+    let peers = join_path(state, "peers.json")
+    write_private(peers, "{\"peers\":[]}")
+    let relay = spawn_iroh_serve(iroh, join_path(state, "server.key"), peers, sock) catch { _ => { server.abort(); return fail_msg("scope serve") } }
+    let addr = read_line(mut relay) catch { _ => { relay.abort(); server.abort(); return fail_msg("scope addr") } }
+    let addrfile = join_path(state, "server-scope.json")
+    write_private(addrfile, addr)
+    let ticket = capture(iroh, ["pair", state.clone(), "client-a", "ClientA"]) catch { _ => { relay.abort(); server.abort(); return fail_msg("scope pair") } }
+    let ticket_file = join_path(state, "ticket-scope")
+    write_private(ticket_file, ticket.trim())
+    let server_id = json_field(addr, "id")
+    let peer_key = join_path(state, "peer.key")
+    if run_plain(iroh, ["enroll", peer_key.clone(), addrfile.clone(), server_id.clone(), ticket_file, "local"]) != 0 { relay.abort(); server.abort(); return fail_msg("scope enroll") }
+    let good = mint(state, "client-a", "user-a", "blood.read blood.write", "scope-good", 300, "https://project.example.invalid/mcp") catch { _ => { relay.abort(); server.abort(); return fail_msg("scope token") } }
+    let tok = join_path(state, "scope.token")
+    write_private(tok, good)
+    let child = spawn_stdio(iroh, ["stdio", peer_key.clone(), addrfile.clone(), server_id.clone(), tok.clone(), "local"], root) catch { _ => { relay.abort(); server.abort(); return fail_msg("scope stdio") } }
+    let _ = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("scope init") } }
+    notify(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("scope ready") } }
+    let listed = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_list\",\"arguments\":{}}}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("scope list") } }
+    let rev = json_field(listed, "revision")
+    let apply = "{\"revision\":\""
+    apply.push(rev)
+    apply.push("\",\"changes\":[{\"action\":\"create\",\"path\":\"experiments/iroh-proof.txt\",\"text\":\"synthetic\"}]}")
+    if !call_ok(mut child, "workspace_apply", apply) { child.abort(); relay.abort(); server.abort(); return fail_msg("iroh apply") }
+    if call_ok(mut child, "workspace_apply", apply) { child.abort(); relay.abort(); server.abort(); return fail_msg("stale cas") }
+    let read = rpc(mut child, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_read\",\"arguments\":{\"path\":\"experiments/iroh-proof.txt\"}}}") catch { _ => { child.abort(); relay.abort(); server.abort(); return fail_msg("iroh read") } }
+    if !read.contains("synthetic") { child.abort(); relay.abort(); server.abort(); return fail_msg("iroh read body") }
+    if call_ok(mut child, "workspace_read", "{\"path\":\"/etc/passwd\"}") { child.abort(); relay.abort(); server.abort(); return fail_msg("forbidden path") }
+    if !call_ok(mut child, "agent_status", "{}") { child.abort(); relay.abort(); server.abort(); return fail_msg("agent status") }
+    child.close_stdin()
+    let _ = child.close() catch { _ => { relay.abort(); server.abort(); return fail_msg("close") } }
+
+    let ro = mint(state, "client-b", "user-b", "blood.read", "scope-ro", 300, "https://project.example.invalid/mcp") catch { _ => { relay.abort(); server.abort(); return fail_msg("ro token") } }
+    // ClientB is not the paired client, so the backend binding must refuse it.
+    write_private(tok, ro)
+    let denied = spawn_stdio(iroh, ["stdio", peer_key.clone(), addrfile.clone(), server_id.clone(), tok.clone(), "local"], root) catch { _ => { relay.abort(); server.abort(); return fail_msg("ro stdio") } }
+    let init = rpc(mut denied, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => "" }
+    if init.contains("\"result\"") { denied.abort(); relay.abort(); server.abort(); return fail_msg("peer client binding") }
+    denied.close_stdin()
+    let _ = denied.close() catch { _ => { relay.abort(); server.abort(); return fail_msg("denied close") } }
+
+    let short = mint(state, "client-a", "user-a", "blood.read blood.write", "rotation-initial", 15, "https://project.example.invalid/mcp") catch { _ => { relay.abort(); server.abort(); return fail_msg("short token") } }
+    write_private(tok, short)
+    let rotating = spawn_stdio(iroh, ["stdio", peer_key.clone(), addrfile.clone(), server_id.clone(), tok.clone(), "local"], root) catch { _ => { relay.abort(); server.abort(); return fail_msg("rotate stdio") } }
+    let _ = rpc(mut rotating, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => { rotating.abort(); relay.abort(); server.abort(); return fail_msg("rotate init") } }
+    notify(mut rotating, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") catch { _ => { rotating.abort(); relay.abort(); server.abort(); return fail_msg("rotate ready") } }
+    let first = rpc(mut rotating, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") catch { _ => { rotating.abort(); relay.abort(); server.abort(); return fail_msg("rotate list") } }
+    if !first.contains("\"result\"") { rotating.abort(); relay.abort(); server.abort(); return fail_msg("rotate initial") }
+    std.sys.Clock.sleep(std.time.millis(16000))
+    let expired = rpc(mut rotating, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}") catch { _ => { rotating.abort(); relay.abort(); server.abort(); return fail_msg("expired") } }
+    if !expired.contains("error") { rotating.abort(); relay.abort(); server.abort(); return fail_msg("expiry") }
+    let renewed_token = mint(state, "client-a", "user-a", "blood.read blood.write", "rotation-renewed", 300, "https://project.example.invalid/mcp") catch { _ => { rotating.abort(); relay.abort(); server.abort(); return fail_msg("renew token") } }
+    write_private(tok, renewed_token)
+    let renewed = rpc(mut rotating, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}") catch { _ => { rotating.abort(); relay.abort(); server.abort(); return fail_msg("renewed") } }
+    if !renewed.contains("\"result\"") { rotating.abort(); relay.abort(); server.abort(); return fail_msg("token reload") }
+    rotating.close_stdin()
+    let _ = rotating.close() catch { _ => { relay.abort(); server.abort(); return fail_msg("rotate close") } }
+
+    let hash = sha256_hex(std.bytes.of_str("scope-good")) catch { _ => { relay.abort(); server.abort(); return fail_msg("hash") } }
+    write_private(join_path(state, "revoked.txt"), hash)
+    write_private(tok, good)
+    let revoked = spawn_stdio(iroh, ["stdio", peer_key.clone(), addrfile.clone(), server_id.clone(), tok.clone(), "local"], root) catch { _ => { relay.abort(); server.abort(); return fail_msg("revoke stdio") } }
+    let after = rpc(mut revoked, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1\"}}}") catch { _ => "" }
+    if after.contains("\"result\"") && !after.contains("error") {
+        let listed2 = rpc(mut revoked, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") catch { _ => "" }
+        if listed2.contains("\"result\"") { revoked.abort(); relay.abort(); server.abort(); return fail_msg("token revocation") }
+    }
+    revoked.close_stdin()
+    let _ = revoked.close() catch { _ => { relay.abort(); server.abort(); return fail_msg("revoke close") } }
+    relay.abort()
+    server.abort()
+    std.sys.Stdio.write_out("PASS iroh write cas scopes expiry rotation revocation\n") ?? ()
+    0
+}
+
+priv fn broker_check(state: str, iroh: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, Native } {
+    if iroh.len() == 0 { return 0 }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(18991), std.sys.ListenOptions {}) catch { _ => return fail_msg("broker listen") }
+    // The broker is a separate process; answer one renewal from this process after spawn by... 
+    // Use a short-lived helper is hard, so write the expected token file through the broker against a one-shot listener in a child blood process.
+    let _ = listener
+    // Start broker only if we can serve the issuer from this same process after launching broker? Broker blocks.
+    // Launch broker, then accept one HTTP request here.
+    let cfg = join_path(state, "broker.json")
+    let secret = join_path(state, "broker.secret")
+    let refresh = join_path(state, "broker.refresh")
+    let access = join_path(state, "broker.access")
+    write_private(secret, "s3cret")
+    write_private(refresh, "refresh-1")
+    let body = "{\"token_url\":\"http://127.0.0.1:18991/token\",\"client_id\":\"client-a\",\"client_secret_file\":"
+    body.push(std.json.encode(secret))
+    body.push(",\"refresh_token_file\":")
+    body.push(std.json.encode(refresh))
+    body.push(",\"access_token_file\":")
+    body.push(std.json.encode(access))
+    body.push(",\"audience\":\"https://project.example.invalid/mcp\",\"scope\":\"blood.read\",\"renew_before_secs\":30}")
+    write_private(cfg, body)
+    let broker = spawn_stdio(iroh, ["broker", cfg], state) catch { _ => { std.sys.Net.close_quiet(move listener); return fail_msg("broker spawn") } }
+    let conn = std.sys.Net.accept(listener) catch {
+        err => {
+            let _ = err
+            broker.abort()
+            std.sys.Net.close_quiet(move listener)
+            return fail_msg("broker accept")
+        }
+    }
+    let _ = read_http_request(conn)
+    let reply_body = "{\"access_token\":\"renewed.token.value\",\"refresh_token\":\"refresh-2\"}"
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+    std.text.push_u64(mut resp, reply_body.len())
+    resp.push("\r\nConnection: close\r\n\r\n")
+    resp.push(reply_body)
+    std.sys.Net.send(conn, std.bytes.of_str(resp)) ?? ()
+    std.sys.Net.close_quiet(move conn)
+    let waited: u64 = 0
+    while waited < 40 && !(std.sys.Fs.exists(access) catch { _ => false }) {
+        std.sys.Clock.sleep(std.time.millis(50))
+        waited += 1
+    }
+    let got = std.sys.Fs.read_regular_bounded_nofollow(access, 256) catch { _ => std.bytes.Bytes.new() }
+    if (got.to_str() ?? "") != "renewed.token.value" { broker.abort(); std.sys.Net.close_quiet(move listener); return fail_msg("broker token") }
+    let next = std.sys.Fs.read_regular_bounded_nofollow(refresh, 256) catch { _ => std.bytes.Bytes.new() }
+    if (next.to_str() ?? "") != "refresh-2" { broker.abort(); std.sys.Net.close_quiet(move listener); return fail_msg("broker refresh rotation") }
+    broker.abort()
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("PASS broker renewal\n") ?? ()
+    0
+}
+
+priv fn read_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 20 {
+        let n = std.sys.Net.recv_upto(conn, mut buf, 4096) catch { _ => break }
+        if n == 0 { break }
+        let text = buf.to_str() ?? ""
+        if text.contains("\r\n\r\n") { return text }
+        i += 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn audit_verify_state(state: str, root: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    let store = open_store(state, root, false)?
+    audit_verify(store, join_path(state, "audit.jsonl"))?
+}
+
+priv fn run_plain(bin: str, args: Vec<str>) -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let out = std.sys.Process.run_status(cmd) catch { _ => return 1 }
+    match out.status {
+        .Code(0) => 0
+        _ => 1
+    }
+}
+
+priv fn capture(bin: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Rejected } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run(cmd) catch { _ => fail reject("capture") }
+    out.stdout.trim().clone()
+}
+
+priv fn spawn_iroh_serve(iroh: str, key: str, peers: str, sock: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(iroh)
+    std.sys.arg(mut cmd, "serve")
+    std.sys.arg(mut cmd, key)
+    std.sys.arg(mut cmd, peers)
+    std.sys.arg(mut cmd, "project.example.invalid")
+    std.sys.arg(mut cmd, "local")
+    std.sys.arg(mut cmd, sock)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn json_field(text: str, key: str) -> str {
+    let needle = "\""
+    needle.push(key)
+    needle.push("\":\"")
+    let at = text.find(needle) catch { _ => return "" }
+    let start = at + needle.len()
+    let rest = text[start..text.len()]
+    let end = rest.find("\"") catch { _ => rest.len() }
+    rest[0..end].clone()
+}

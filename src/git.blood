@@ -1,0 +1,59 @@
+namespace blood_mcp
+
+pub fn git_env() -> Vec<str> {
+    [
+        "PATH=/usr/bin:/bin",
+        "HOME=/nonexistent",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=Review Bridge",
+        "GIT_COMMITTER_NAME=Review Bridge",
+        "GIT_AUTHOR_EMAIL=review@localhost",
+        "GIT_COMMITTER_EMAIL=review@localhost",
+        "LC_ALL=C",
+    ]
+}
+
+pub fn git(repo: str, args: Vec<str>, stdin: Option<str>) -> str needs { std.sys.Process } fails { Rejected } {
+    let cmd = std.sys.command("/usr/bin/git")
+    std.sys.arg(mut cmd, "--no-replace-objects")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "gc.auto=0")
+    let git_dir = "--git-dir="
+    git_dir.push(repo)
+    std.sys.arg(mut cmd, git_dir)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(git_env())
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    if stdin is .Some(data) {
+        let child = std.sys.spawn_stdin(cmd) catch { _ => fail reject("git unavailable") }
+        child.write_all(std.bytes.of_str(data)) catch {
+            _ => {
+                child.abort()
+                fail reject("git unavailable")
+            }
+        }
+        child.close_stdin()
+        let out = child.close() catch { _ => fail reject("git unavailable") }
+        require(!out.timed_out, "git timeout")?
+        match out.status {
+            .Code(0) => out.stdout
+            _ => fail reject("git unavailable")
+        }
+    } else {
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail reject("git unavailable")
+            std.sys.Nonzero { output } => {
+                if output.timed_out { fail reject("git timeout") }
+                fail reject("git unavailable")
+            }
+        }
+        out.stdout
+    }
+}
+
+pub fn git_ok(repo: str, args: Vec<str>) needs { std.sys.Process } fails { Rejected } {
+    let _ = git(repo, args, .None)?
+}

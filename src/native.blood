@@ -1,0 +1,25 @@
+namespace blood_mcp
+
+/// Trusted native bindings. OpenSSL 3 provides SHA-256, HMAC-SHA-256 and RS256
+/// verification. SQLite stores the guidance queue. Blood's own crypto packages
+/// remain unaudited and are not used for authentication.
+pub extern service Native {
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "blood_mcp_sha256"
+    fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "blood_mcp_hmac_sha256"
+    fn rand_bytes(mut out: [u8]) -> i32 = "blood_mcp_rand_bytes"
+    fn rsa_bits(pem: [u8]) -> i32 = "blood_mcp_rsa_bits"
+    fn rs256_verify(pem: [u8], msg: [u8], sig: [u8]) -> i32 = "blood_mcp_rs256_verify"
+    fn rsa_keygen(priv_path: [u8], pub_path: [u8]) -> i32 = "blood_mcp_rsa_keygen"
+    fn rs256_sign(pem: [u8], msg: [u8], mut out: [u8]) -> i32 = "blood_mcp_rs256_sign"
+    fn geteuid() -> i32 = "blood_mcp_geteuid"
+    fn umask(mask: i32) -> i32 = "blood_mcp_umask"
+    fn chmod(path: [u8], mode: i32) -> i32 = "blood_mcp_chmod"
+    fn private_file(path: [u8], max_bytes: u64) -> i32 = "blood_mcp_private_file"
+    fn private_dir(path: [u8]) -> i32 = "blood_mcp_private_dir"
+    fn mkdir_0700(path: [u8]) -> i32 = "blood_mcp_mkdir_0700"
+    fn dir_bytes(path: [u8]) -> i64 = "blood_mcp_dir_bytes"
+    fn sqlite_open(path: [u8]) -> i64 = "blood_mcp_sqlite_open"
+    fn sqlite_close(handle: i64) -> i32 = "blood_mcp_sqlite_close"
+    fn sqlite_exec(handle: i64, sql: [u8], params: [u8]) -> i32 = "blood_mcp_sqlite_exec"
+    fn sqlite_query(handle: i64, sql: [u8], params: [u8], mut out: [u8]) -> i64 = "blood_mcp_sqlite_query"
+}

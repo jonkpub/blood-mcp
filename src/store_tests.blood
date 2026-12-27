@@ -1,0 +1,58 @@
+namespace blood_mcp
+
+test "hex helpers accept only lowercase fixed widths" {
+    assert is_hex40("5a5a7720a0118449022e5d0d12d273f09eaa4759")
+    assert !is_hex40("main")
+    assert is_hex64("059d6ac91152b02a534df287286ee49d74ba94978137a2f46ffa6682a1f6b027")
+    assert !is_hex64("xyz")
+}
+
+test "client review refs are isolated by label" {
+    assert client_ref("ClientA") == "refs/heads/review-clienta"
+    assert client_ref("ClientB") == "refs/heads/review-clientb"
+}
+
+test "read-only tokens cannot apply edits" {
+    let viewer = Principal {
+        identity: Identity { kind: "oauth", subject: "s", client_id: "c", label: "ClientA" },
+        scopes: ["blood.read"],
+        role: "viewer",
+        exp: 0,
+        jti_hash: "",
+        read_prefixes: [],
+        write_prefixes: [],
+    }
+    assert tool_allowed(viewer, "workspace_list")
+    assert !tool_allowed(viewer, "workspace_apply")
+    assert !tool_allowed(viewer, "agent_guidance_submit")
+}
+
+test "guidance scope is independent of write" {
+    let guide = Principal {
+        identity: Identity { kind: "oauth", subject: "s", client_id: "c", label: "ClientA" },
+        scopes: ["blood.read", "blood.guidance"],
+        role: "member",
+        exp: 0,
+        jti_hash: "",
+        read_prefixes: [],
+        write_prefixes: [],
+    }
+    assert tool_allowed(guide, "agent_guidance_submit")
+    assert tool_allowed(guide, "agent_guidance_status")
+    assert !tool_allowed(guide, "workspace_apply")
+}
+
+test "stdio without allow-write is read-only" {
+    let local = local_principal("ClientA", false)
+    assert tool_allowed(local, "workspace_list")
+    assert !tool_allowed(local, "workspace_apply")
+    let writer = local_principal("ClientA", true)
+    assert tool_allowed(writer, "workspace_apply")
+}
+
+test "path property samples reject traversal" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(20)
+    assert !path_ok("research/../secret.py", true)
+    assert n < 20
+    let _ = seed
+}

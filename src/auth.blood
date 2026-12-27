@@ -1,0 +1,263 @@
+namespace blood_mcp
+
+@derive(std.Json)
+pub struct OauthClient {
+    pub label: str
+    pub subject: str
+    pub client_id: str
+    pub role: str = "member"
+    pub disabled: bool = false
+    pub scopes: Vec<str> = []
+    pub read_prefixes: Vec<str> = []
+    pub write_prefixes: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct OauthKey {
+    pub kid: str
+    pub pem: str
+}
+
+@derive(std.Json)
+pub struct OauthFile {
+    pub issuer: str
+    pub resource: str
+    pub clients: Vec<OauthClient>
+    pub keys: Vec<OauthKey> = []
+}
+
+@derive(std.Json)
+struct JwtHeader {
+    alg: str
+    typ: str = ""
+    kid: str = ""
+}
+
+@derive(std.Json)
+struct JwtClaims {
+    iss: str
+    aud: str
+    sub: str
+    client_id: str
+    jti: str
+    exp: i64
+    iat: i64
+    nbf: i64 = 0
+    scope: str
+}
+
+pub struct Principal {
+    pub identity: Identity
+    pub scopes: Vec<str>
+    pub role: str
+    pub exp: i64
+    pub jti_hash: str
+    pub read_prefixes: Vec<str>
+    pub write_prefixes: Vec<str>
+}
+
+pub struct AuthState {
+    pub oauth: OauthFile
+    pub pems: Map<str, str>
+    pub default_pem: str
+    pub revoked_mtime: i64
+    pub revoked: Vec<str>
+    pub disabled_mtime: i64
+    pub disabled: Vec<str>
+}
+
+pub fn auth_load(state: str) -> AuthState needs { std.sys.Fs, Native } fails { Rejected } {
+    let raw = read_private(join_path(state, "oauth.json"), 16_384)?
+    let oauth = std.json.decode<OauthFile>(bytes_to_str(raw)?) catch { _ => fail reject("invalid oauth configuration") }
+    require(oauth.clients.len() >= 1 && oauth.clients.len() <= 8, "invalid oauth configuration")?
+    for c in oauth.clients {
+        let _ = client_ceiling(c.scopes.clone())?
+    }
+    let pems = Map.new<str, str>()
+    let default_pem = ""
+    if oauth.keys.len() == 0 {
+        let pem = read_private(join_path(state, "public.pem"), 8192)?
+        require(Native.rsa_bits(pem.view_of()) >= 2048, "invalid public key")?
+        default_pem = bytes_to_str(pem)?
+    } else {
+        for k in oauth.keys {
+            let path = join_path(state, k.pem)
+            let pem = read_private(path, 8192)?
+            require(Native.rsa_bits(pem.view_of()) >= 2048, "invalid public key")?
+            pems.insert(k.kid.clone(), bytes_to_str(pem)?)
+        }
+        default_pem = pems.get(oauth.keys[0].kid) catch { _ => fail reject("invalid public key") }
+    }
+    AuthState {
+        oauth,
+        pems,
+        default_pem,
+        revoked_mtime: 0,
+        revoked: [],
+        disabled_mtime: 0,
+        disabled: [],
+    }
+}
+
+pub fn auth_refresh(mut auth: AuthState, state: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    auth.revoked = load_hash_list(join_path(state, "revoked.txt"))?
+    auth.disabled = load_label_list(join_path(state, "disabled.txt"))?
+}
+
+priv fn load_hash_list(path: str) -> Vec<str> needs { std.sys.Fs, Native } fails { Rejected } {
+    let _ = std.sys.Fs.lstat(path) catch { _ => return [] }
+    let raw = read_private(path, 1_048_576)?
+    let text = raw.to_str() catch { _ => fail reject("invalid revocation list") }
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        let item = line.trim()
+        if item.len() == 0 { continue }
+        require(is_hex64(item), "invalid revocation list")?
+        out.push(item)
+    }
+    out
+}
+
+priv fn load_label_list(path: str) -> Vec<str> needs { std.sys.Fs, Native } fails { Rejected } {
+    let _ = std.sys.Fs.lstat(path) catch { _ => return [] }
+    let raw = read_private(path, 4096)?
+    let text = raw.to_str() catch { _ => fail reject("invalid disable list") }
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        let item = line.trim()
+        if item.len() == 0 { continue }
+        require(item == "ClientA" || item == "ClientB", "invalid disable list")?
+        out.push(item)
+    }
+    out
+}
+
+pub fn verify_bearer(mut auth: AuthState, state: str, token: str) -> Principal needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    auth_refresh(mut auth, state)?
+    require(token.len() > 0 && token.len() <= 8192, "unauthorized")?
+    let parts = token.split(".")
+    require(parts.len() == 3, "unauthorized")?
+    let header_bytes = b64url(parts[0])?
+    let payload_bytes = b64url(parts[1])?
+    let sig = b64url(parts[2])?
+    let header = std.json.decode<JwtHeader>(bytes_to_str(header_bytes)?) catch { _ => fail reject("unauthorized") }
+    require(header.alg == "RS256" && header.typ == "at+jwt", "unauthorized")?
+    let pem = if header.kid.len() == 0 { auth.default_pem.clone() } else { auth.pems.get(header.kid) catch { _ => fail reject("unauthorized") } }
+    let msg = parts[0].clone()
+    msg.push(".")
+    msg.push(parts[1])
+    require(Native.rs256_verify(std.bytes.of_str(pem), std.bytes.of_str(msg), sig.view_of()) == 1, "unauthorized")?
+    let claims = std.json.decode<JwtClaims>(bytes_to_str(payload_bytes)?) catch { _ => fail reject("unauthorized") }
+    require(claims.iss == auth.oauth.issuer && claims.aud == auth.oauth.resource, "unauthorized")?
+    require(claims.exp > claims.iat && claims.exp - claims.iat <= 900, "unauthorized")?
+    let now = wall_seconds()
+    require(claims.iat <= now + 30 && claims.exp > now, "unauthorized")?
+    if claims.nbf != 0 { require(claims.nbf <= now, "unauthorized")? }
+    let client = find_client(auth.oauth.clients, claims.sub, claims.client_id)?
+    require(!client.disabled, "unauthorized")?
+    for d in auth.disabled { require(d != client.label, "unauthorized")? }
+    let jti_hash = sha256_hex(std.bytes.of_str(claims.jti))?
+    for r in auth.revoked { require(r != jti_hash, "unauthorized")? }
+    let scopes = parse_scopes(claims.scope)?
+    let ceiling = client_ceiling(client.scopes)?
+    for s in scopes {
+        require(has_scope(ceiling, s), "unauthorized")?
+    }
+    Principal {
+        identity: Identity { kind: "oauth", subject: claims.sub, client_id: claims.client_id, label: client.label },
+        scopes,
+        role: client.role,
+        exp: claims.exp,
+        jti_hash,
+        read_prefixes: client.read_prefixes,
+        write_prefixes: client.write_prefixes,
+    }
+}
+
+priv fn find_client(clients: Vec<OauthClient>, sub: str, client_id: str) -> OauthClient fails { Rejected } {
+    for c in clients {
+        if c.subject == sub && c.client_id == client_id { return c.clone() }
+    }
+    fail reject("unauthorized")
+}
+
+pub fn has_scope(scopes: Vec<str>, want: str) -> bool {
+    for s in scopes { if s == want { return true } }
+    false
+}
+
+pub fn recheck_principal(mut auth: AuthState, state: str, principal: Principal) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    auth_refresh(mut auth, state)?
+    let now = wall_seconds()
+    require(principal.exp > now, "unauthorized")?
+    for r in auth.revoked { require(r != principal.jti_hash, "unauthorized")? }
+    for d in auth.disabled { require(d != principal.identity.label, "unauthorized")? }
+}
+
+priv fn b64url(s: str) -> std.bytes.Bytes fails { Rejected } {
+    let decoded = std.enc.base64_decode_vec_with(std.bytes.of_str(s), .Url, .Lenient) catch {
+        _ => std.enc.base64_decode_vec(std.bytes.of_str(pad_b64(s)), .Url) catch { _ => fail reject("unauthorized") }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(decoded)
+    out
+}
+
+priv fn pad_b64(s: str) -> str {
+    let out = s.clone()
+    while out.len() % 4 != 0 { out.push("=") }
+    out
+}
+
+pub fn parse_scopes(raw: str) -> Vec<str> fails { Rejected } {
+    let scopes = raw.split(" ")
+    require(scopes.len() >= 1, "unauthorized")?
+    let seen = Map.new<str, bool>()
+    for s in scopes {
+        require(s == "blood.read" || s == "blood.write" || s == "blood.guidance", "unauthorized")?
+        require(!seen.contains(s), "unauthorized")?
+        seen.insert(s.clone(), true)
+    }
+    require(has_scope(scopes, "blood.read"), "unauthorized")?
+    scopes
+}
+
+pub fn client_ceiling(configured: Vec<str>) -> Vec<str> fails { Rejected } {
+    if configured.len() == 0 {
+        let only: Vec<str> = ["blood.read"]
+        return only
+    }
+    parse_scopes(join_scopes(configured))?
+}
+
+priv fn join_scopes(scopes: Vec<str>) -> str {
+    let out = ""
+    for i in 0..scopes.len() {
+        if i > 0 { out.push(" ") }
+        out.push(scopes[i])
+    }
+    out
+}
+
+pub fn local_principal(label: str, allow_write: bool) -> Principal {
+    let scopes: Vec<str> = if allow_write { ["blood.read", "blood.write", "blood.guidance"] } else { ["blood.read"] }
+    Principal {
+        identity: Identity { kind: "local-stdio", subject: "local", client_id: label.clone(), label: label.clone() },
+        scopes,
+        role: if allow_write { "admin" } else { "viewer" },
+        exp: 0,
+        jti_hash: "",
+        read_prefixes: [],
+        write_prefixes: [],
+    }
+}
+
+pub fn tool_allowed(principal: Principal, tool: str) -> bool {
+    let read = tool == "projects" || tool == "read_artifact" || tool == "workspace_list" || tool == "workspace_history" || tool == "workspace_read" || tool == "workspace_search" || tool == "workspace_diff" || tool == "workspace_preview" || tool == "workspace_symbols" || tool == "workspace_callers" || tool == "workspace_diagnostics" || tool == "agent_status" || tool == "agent_guidance_status" || tool == "workspace_op_status" || tool == "workspace_changes" || tool == "workspace_review_query"
+    let write = tool == "workspace_apply" || tool == "workspace_revert" || tool == "propose" || tool == "workspace_branch"
+    let guide = tool == "agent_guidance_submit"
+    if read { return has_scope(principal.scopes, "blood.read") }
+    if write { return has_scope(principal.scopes, "blood.write") }
+    if guide { return has_scope(principal.scopes, "blood.write") || has_scope(principal.scopes, "blood.guidance") }
+    false
+}

@@ -1,0 +1,130 @@
+namespace blood_mcp
+
+pub struct PolicyCache {
+    pub sanitize: Option<ps.Compiled>
+    pub review: Option<ps.Compiled>
+}
+
+pub fn policy_cache_load(home: str) -> PolicyCache needs { std.sys.Fs } {
+    PolicyCache {
+        sanitize: compile_policy(join_path(home, "policy/sanitize.js"), "sanitize.js"),
+        review: compile_policy(join_path(home, "policy/review.js"), "review.js"),
+    }
+}
+
+priv fn compile_policy(path: str, name: str) -> Option<ps.Compiled> needs { std.sys.Fs } {
+    let src = std.sys.Fs.read_text_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    match ps.compile_script(ps.Script { name: name.clone(), code: src }, false, .Some(65_536)) {
+        .Ok(compiled) => .Some(compiled),
+        .Err(_) => .None,
+    }
+}
+
+pub fn policy_allow(cache: PolicyCache, text: str) -> bool needs { std.sys.Clock } fails { Rejected } {
+    require(!has_forbidden_text(text), "invalid bounded text")?
+    let compiled = cache.sanitize ?? fail reject("policy unavailable")
+    provide { ps.NoHost, ps.InternalSecrets } {
+        let spec = ps.run_spec_default()
+        spec.limits.timeout_ms = .Some(500)
+        spec.limits.max_steps = .Some(200_000)
+        spec.limits.max_source_bytes = .Some(65_536)
+        spec.limits.max_heap_bytes = .Some(8_388_608)
+        spec.limits.max_output_bytes = .Some(65_536)
+        spec.limits.max_result_bytes = .Some(16_384)
+        spec.globals = [
+            ps.Global.Value { name: "TEXT", value: ps.str(text) },
+            ps.Global.Value { name: "LIMIT", value: ps.num(1600.0) },
+        ]
+        let out = ps.run_pure_compiled(spec, compiled)
+        match out.result {
+            .Done(value) => policy_ok(value)?
+            .Failed(_) => fail reject("invalid bounded text")
+        }
+    }
+}
+
+priv fn policy_ok(value: ps.Value) -> bool fails { Rejected } {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "ok" {
+                    match values[i] {
+                        .Bool { value } => {
+                            require(value, "non-project or sensitive content rejected")?
+                            return true
+                        }
+                        _ => fail reject("invalid bounded text")
+                    }
+                }
+            }
+            fail reject("invalid bounded text")
+        }
+        _ => fail reject("invalid bounded text")
+    }
+}
+
+pub fn review_symbols(cache: PolicyCache, path: str, text: str) -> str needs { std.sys.Clock } fails { Rejected } {
+    run_review(cache, "symbols", path, "", text)?
+}
+
+pub fn review_callers(cache: PolicyCache, name: str, path: str, text: str) -> str needs { std.sys.Clock } fails { Rejected } {
+    run_review(cache, "callers", path, name, text)?
+}
+
+pub fn review_lint(cache: PolicyCache, path: str, text: str) -> str needs { std.sys.Clock } fails { Rejected } {
+    run_review(cache, "lint", path, "", text)?
+}
+
+priv fn run_review(cache: PolicyCache, mode: str, path: str, name: str, text: str) -> str needs { std.sys.Clock } fails { Rejected } {
+    let compiled = cache.review ?? fail reject("policy unavailable")
+    provide { ps.NoHost, ps.InternalSecrets } {
+        let spec = ps.run_spec_default()
+        spec.limits.timeout_ms = .Some(800)
+        spec.limits.max_steps = .Some(400_000)
+        spec.limits.max_heap_bytes = .Some(16_777_216)
+        spec.limits.max_output_bytes = .Some(131_072)
+        spec.limits.max_result_bytes = .Some(65_536)
+        spec.globals = [
+            ps.Global.Value { name: "MODE", value: ps.str(mode) },
+            ps.Global.Value { name: "PATH", value: ps.str(path) },
+            ps.Global.Value { name: "NAME", value: ps.str(name) },
+            ps.Global.Value { name: "TEXT", value: ps.str(text) },
+        ]
+        let out = ps.run_pure_compiled(spec, compiled)
+        match out.result {
+            .Done(value) => value_json(value)?
+            .Failed(_) => fail reject("review unavailable")
+        }
+    }
+}
+
+pub fn value_json(value: ps.Value) -> str fails { Rejected } {
+    match value {
+        .Object { keys, values } => {
+            let s = "{"
+            for i in 0..keys.len() {
+                if i > 0 { s.push(",") }
+                s.push(std.json.encode(keys[i]))
+                s.push(":")
+                s.push(value_json(values[i].clone())?)
+            }
+            s.push("}")
+            s
+        }
+        .Array { items } => {
+            let s = "["
+            for i in 0..items.len() {
+                if i > 0 { s.push(",") }
+                s.push(value_json(items[i].clone())?)
+            }
+            s.push("]")
+            s
+        }
+        .Str { value, .. } => std.json.encode(value)
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => std.json.encode(value)
+        .Null => "null"
+        .Labeled { value, .. } => value_json(value)?
+        _ => "null"
+    }
+}
