@@ -8,8 +8,23 @@ pub struct Audit {
     pub seq: u64
 }
 
-pub fn audit_open(state: str) -> Audit {
-    Audit { path: join_path(state, "audit.jsonl"), fail_count: 0, fail_window_start: 0, prev: "0", seq: 0 }
+pub fn audit_open(state: str) -> Audit needs { std.sys.Fs } {
+    let path = join_path(state, "audit.jsonl")
+    let prev = "0"
+    let seq: u64 = 0
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path.clone(), 8_388_608) catch { _ => std.bytes.Bytes.new() }
+    let text = data.to_str() ?? ""
+    for line in text.lines() {
+        if line.len() == 0 { continue }
+        let mac_at = line.find("\"mac\":\"") catch { _ => continue }
+        if mac_at + 7 >= line.len() || line.len() < 2 { continue }
+        prev = line[mac_at + 7..line.len() - 2].clone()
+        let seq_at = line.find("\"seq\":") catch { _ => continue }
+        let rest = line[seq_at + 6..line.len()]
+        let comma = rest.find(",") catch { _ => rest.len() }
+        seq = std.text.parse_u64(rest[0..comma]) ?? seq
+    }
+    Audit { path: path, fail_count: 0, fail_window_start: 0, prev: prev, seq: seq }
 }
 
 pub fn audit_write(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native } {

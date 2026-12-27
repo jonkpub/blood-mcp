@@ -9,6 +9,8 @@ pub extern service Native {
     fn rand_bytes(mut out: [u8]) -> i32 = "blood_mcp_rand_bytes"
     fn rsa_bits(pem: [u8]) -> i32 = "blood_mcp_rsa_bits"
     fn rs256_verify(pem: [u8], msg: [u8], sig: [u8]) -> i32 = "blood_mcp_rs256_verify"
+    fn rsa_keygen(priv_path: [u8], pub_path: [u8]) -> i32 = "blood_mcp_rsa_keygen"
+    fn rs256_sign(pem: [u8], msg: [u8], mut out: [u8]) -> i32 = "blood_mcp_rs256_sign"
     fn geteuid() -> i32 = "blood_mcp_geteuid"
     fn umask(mask: i32) -> i32 = "blood_mcp_umask"
     fn chmod(path: [u8], mode: i32) -> i32 = "blood_mcp_chmod"

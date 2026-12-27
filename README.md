@@ -29,7 +29,10 @@ blood pkg fetch
 blood check
 blood test --all-reaching
 blood build blood_mcp.main -o ./blood-mcp
+./blood-mcp e2e "$PWD" "$PWD/blood-mcp"
 ```
+
+The end-to-end harness is Blood. Pass the Iroh adapter binary as a third argument to include pairing, connection reuse, resource discovery, revocation teardown, scope checks, token rotation, and broker renewal.
 
 ## Start
 

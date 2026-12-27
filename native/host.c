@@ -19,6 +19,7 @@
 static int bounded_len(size_t n, size_t max) {
     return n <= max;
 }
+static int copy_path(const uint8_t *path, size_t n, char *buf, size_t buf_n);
 
 int32_t blood_mcp_sha256(const uint8_t *data, size_t n, uint8_t *out, size_t out_n) {
     if (!out || out_n < 32) return -1;
@@ -90,6 +91,55 @@ int32_t blood_mcp_rs256_verify(
     EVP_MD_CTX_free(ctx);
     EVP_PKEY_free(key);
     return ok ? 1 : 0;
+}
+
+int32_t blood_mcp_rsa_keygen(const uint8_t *priv_path, size_t priv_n, const uint8_t *pub_path, size_t pub_n) {
+    char priv_buf[PATH_MAX];
+    char pub_buf[PATH_MAX];
+    if (copy_path(priv_path, priv_n, priv_buf, sizeof priv_buf) != 0) return -1;
+    if (copy_path(pub_path, pub_n, pub_buf, sizeof pub_buf) != 0) return -1;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    EVP_PKEY *pkey = NULL;
+    if (!ctx || EVP_PKEY_keygen_init(ctx) != 1 || EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 2048) != 1) {
+        EVP_PKEY_CTX_free(ctx);
+        return -1;
+    }
+    if (EVP_PKEY_keygen(ctx, &pkey) != 1) {
+        EVP_PKEY_CTX_free(ctx);
+        return -1;
+    }
+    EVP_PKEY_CTX_free(ctx);
+    FILE *priv = fopen(priv_buf, "w");
+    FILE *pub = fopen(pub_buf, "w");
+    int ok = priv && pub && PEM_write_PrivateKey(priv, pkey, NULL, NULL, 0, NULL, NULL) && PEM_write_PUBKEY(pub, pkey);
+    if (priv) fclose(priv);
+    if (pub) fclose(pub);
+    EVP_PKEY_free(pkey);
+    if (!ok) return -1;
+    chmod(priv_buf, 0600);
+    chmod(pub_buf, 0600);
+    return 0;
+}
+
+int32_t blood_mcp_rs256_sign(
+    const uint8_t *pem, size_t pem_n,
+    const uint8_t *msg, size_t msg_n,
+    uint8_t *out, size_t out_n
+) {
+    if (!pem || !msg || msg_n == 0 || !out || out_n < 256) return -1;
+    BIO *bio = BIO_new_mem_buf(pem, (int)pem_n);
+    if (!bio) return -1;
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    if (!key) return -1;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    size_t sig_len = out_n;
+    int ok = ctx && EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, key) == 1
+        && EVP_DigestSign(ctx, out, &sig_len, msg, msg_n) == 1;
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    if (!ok || sig_len > 1024) return -1;
+    return (int32_t)sig_len;
 }
 
 int32_t blood_mcp_geteuid(void) {

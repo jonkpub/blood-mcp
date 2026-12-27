@@ -34,35 +34,4 @@ jobs:
           cargo test --locked
           cargo build --locked
       - name: Shared STDIO, HTTP, and Iroh end-to-end
-        run: |
-          python3 -m pip install --quiet pyjwt cryptography
-          python3 tests/e2e_transports.py "$PWD" "$PWD/blood-mcp" "$PWD/iroh-adapter/target/debug/blood-mcp-iroh"
-      - name: Synthetic init and STDIO smoke
-        run: |
-          umask 077
-          STATE="$RUNNER_TEMP/blood-mcp-state"
-          BLOOD_MCP_HOME="$PWD" ./blood-mcp init "$STATE"
-          python3 - << 'PY'
-          import json, os, subprocess
-          env = os.environ.copy()
-          env["BLOOD_MCP_HOME"] = os.getcwd()
-          state = os.environ["STATE"]
-          p = subprocess.Popen(["./blood-mcp","stdio",state,"--client","ClientA"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
-          def rpc(obj):
-              p.stdin.write(json.dumps(obj)+"\n"); p.stdin.flush()
-              return json.loads(p.stdout.readline())
-          init = rpc({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}})
-          assert "result" in init
-          p.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"})+"\n"); p.stdin.flush()
-          tools = rpc({"jsonrpc":"2.0","id":2,"method":"tools/list"})
-          names = [t["name"] for t in tools["result"]["tools"]]
-          assert "workspace_list" in names
-          assert "workspace_apply" not in names
-          assert len(names) >= 16
-          listed = rpc({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{"revision":"main"}}})
-          assert "baseline/placeholder.md" in listed["result"]["content"][0]["text"]
-          p.kill()
-          print("stdio smoke ok")
-          PY
-        env:
-          STATE: ${{ runner.temp }}/blood-mcp-state
+        run: ./blood-mcp e2e "$PWD" "$PWD/blood-mcp" "$PWD/iroh-adapter/target/debug/blood-mcp-iroh"
