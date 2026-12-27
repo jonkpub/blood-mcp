@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+*.sqlite
+*.sqlite-*
+*.pem
+*.key
+*.p12
+*.pfx
+oauth.json
+revoked.txt
+.env*
+state/
+review.git/
+pending/
+audit.jsonl
+*.zip
