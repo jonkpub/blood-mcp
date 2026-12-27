@@ -7,7 +7,7 @@ pub struct HttpConfig {
     pub issuer: str
 }
 
-pub fn serve_http(mut rt: Runtime, cfg: HttpConfig, port: u16, unix_path: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+pub fn serve_http(mut rt: Runtime, cfg: HttpConfig, port: u16, unix_path: str) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
         _ => {
             std.sys.Stdio.eprintln("listen failed")
@@ -98,7 +98,7 @@ priv fn accept_ready(mut poll: std.sys.Poller, mut conns: Map<i32, ConnBuf>, lis
     conns.insert(raw, ConnBuf { data: std.bytes.Bytes.new(), unix, started: std.sys.Clock.now(), authed: false })
 }
 
-priv fn service_conn(mut rt: Runtime, cfg: HttpConfig, mut poll: std.sys.Poller, mut conns: Map<i32, ConnBuf>, fd: i32, dead: bool) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+priv fn service_conn(mut rt: Runtime, cfg: HttpConfig, mut poll: std.sys.Poller, mut conns: Map<i32, ConnBuf>, fd: i32, dead: bool) needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     let held = conns.remove(fd)
     let .Some(conn) = held else { return }
     if dead || std.sys.Clock.now() - conn.started > 15_000_000_000 {
@@ -224,7 +224,7 @@ priv fn drop_conn(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.s
     std.sys.Net.close_quiet(move conn)
 }
 
-priv fn handle_conn(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+priv fn handle_conn(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     let buf = std.bytes.Bytes.new()
     let tmp = std.bytes.Bytes.zeroed(4096)
     let slice = tmp.slice_mut(0, 4096)
@@ -353,14 +353,10 @@ priv fn header(req: HttpReq, name: str) -> Option<str> {
     .None
 }
 
-priv fn route(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd, req: HttpReq, raw: std.bytes.Bytes, unix: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+priv fn route(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd, req: HttpReq, raw: std.bytes.Bytes, unix: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     let _ = unix
     if req.path == "/.well-known/oauth-protected-resource/mcp" && req.method == "GET" {
-        let body = "{\"resource\":"
-        body.push(std.json.encode(cfg.resource))
-        body.push(",\"authorization_servers\":[")
-        body.push(std.json.encode(cfg.issuer))
-        body.push("]}")
+        let body = oauth_metadata(cfg.resource, cfg.issuer)
         write_http(conn, 200, "application/json", body, [])
         return
     }
@@ -378,8 +374,16 @@ priv fn route(mut rt: Runtime, cfg: HttpConfig, conn: std.os.Fd, req: HttpReq, r
         write_http(conn, 413, "text/plain", "too large", [])
         return
     }
-    let reply = handle_rpc(mut rt, payload)
-    write_http(conn, 200, "application/json", reply, [])
+    let session_hdr = header(req, "mcp-session-id") ?? ""
+    rt.session_id = session_hdr
+    let handled = handle_rpc_ex(mut rt, payload)
+    write_http(conn, handled.status, "application/json", handled.body, handled.headers)
+}
+
+pub struct RpcHttp {
+    pub status: u16
+    pub body: str
+    pub headers: Vec<(str, str)>
 }
 
 priv fn challenge(cfg: HttpConfig) -> str {
@@ -389,15 +393,45 @@ priv fn challenge(cfg: HttpConfig) -> str {
     s
 }
 
-pub fn handle_rpc(mut rt: Runtime, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
-    let session_catalog = catalog_for(rt.principal) catch { _ => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}" }
-    let config = mcp.Session.Config.new("Blood Review", "3.0.0")
+pub fn handle_rpc(mut rt: Runtime, payload: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
+    handle_rpc_ex(mut rt, payload).body
+}
+
+pub fn handle_rpc_ex(mut rt: Runtime, payload: str) -> RpcHttp needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
+    let info = parse_protocol(payload) catch { _ => return RpcHttp { status: 400, body: "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"parse error\"}}", headers: [] } }
+    if !supported_version(info.version) {
+        return RpcHttp { status: 400, body: "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\"}}", headers: [] }
+    }
+    let principal_key = identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label)
+    if info.notification {
+        return RpcHttp { status: 202, body: "", headers: [] }
+    }
+    let session_catalog = catalog_for(rt.principal) catch { _ => return RpcHttp { status: 500, body: "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}", headers: [] } }
+    let config = mcp.Session.Config.new("Blood Review", "3.1.0")
     config.max_message_bytes = MAX_STDIO_LINE
-    let session = mcp.Session.new(config, session_catalog) catch { _ => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}" }
-    // Stateless HTTP: each POST is a fresh session. Handshake-era tools/call needs initialize first
-    // unless the client already sent initialize or a 2026-07-28 _meta protocol version.
-    if !payload.contains("\"initialize\"") && !payload.contains("server/discover") && !payload.contains("io.modelcontextprotocol/protocolVersion") {
-        let init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"http\",\"version\":\"1\"}}}"
+    let session = mcp.Session.new(config, session_catalog) catch { _ => return RpcHttp { status: 500, body: "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"unavailable\"}}", headers: [] } }
+    let headers = Vec.new<(str, str)>()
+    if info.modern || info.method == "server/discover" {
+        // 2026-07-28 requests carry protocol metadata and do not use handshake sessions.
+    } else if info.initialize {
+        let sid = new_session_id(principal_key.clone()) catch { _ => "" }
+        let rec = SessionRec { id: sid.clone(), principal: principal_key.clone(), version: if info.version.len() > 0 { info.version.clone() } else { "2025-11-25" }, ready: false, created: std.sys.Clock.now() }
+        session_put(mut rt.sessions, move rec) ?? ()
+        rt.session_id = sid.clone()
+        headers.push(("mcp-session-id", sid))
+        headers.push(("mcp-protocol-version", if info.version.len() > 0 { info.version.clone() } else { "2025-11-25" }))
+    } else {
+        let sid = if rt.session_id.len() > 0 { rt.session_id.clone() } else { latest_session(rt.sessions, principal_key.clone()) }
+        if sid.len() == 0 {
+            return RpcHttp { status: 400, body: "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32002,\"message\":\"session required\"}}", headers: [] }
+        }
+        let rec = session_get(rt.sessions, sid.clone(), principal_key.clone()) catch {
+            _ => return RpcHttp { status: 404, body: "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,\"message\":\"unknown session\"}}", headers: [] }
+        }
+        headers.push(("mcp-session-id", rec.id.clone()))
+        let init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":"
+        init.push(std.json.encode(rec.version.clone()))
+        init.push(",\"capabilities\":{},\"clientInfo\":{\"name\":\"http\",\"version\":\"1\"}}}")
         let _ = session.feed(std.bytes.of_str(init))
         let _ = session.take_outbound()
         let ready = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
@@ -411,7 +445,9 @@ pub fn handle_rpc(mut rt: Runtime, payload: str) -> str needs { std.sys.Fs, std.
                 let result = dispatch_tool(mut rt, call.name, call.arguments_raw) catch {
                     err => {
                         let _ = session.reply_tool(call.id, mcp.Tool.Result.error(error_json(err)))
-                        return session.take_outbound()[0].bytes.to_str() ?? "{}"
+                        let failed = session.take_outbound()
+                        let body = if failed.len() == 0 { "{}" } else { failed[0].bytes.to_str() ?? "{}" }
+                        return RpcHttp { status: 200, body, headers }
                     }
                 }
                 let _ = session.reply_tool(call.id, tool_ok(result))
@@ -427,8 +463,18 @@ pub fn handle_rpc(mut rt: Runtime, payload: str) -> str needs { std.sys.Fs, std.
         }
     }
     let out = session.take_outbound()
-    if out.len() == 0 { return "{}" }
-    out[0].bytes.to_str() ?? "{}"
+    let body = if out.len() == 0 { "{}" } else { out[0].bytes.to_str() ?? "{}" }
+    RpcHttp { status: 200, body, headers }
+}
+
+priv fn latest_session(sessions: Map<str, SessionRec>, principal: str) -> str {
+    let found = ""
+    for id in sessions.keys_view() {
+        if sessions.lookup(id) is .Some(rec) {
+            if rec.principal == principal { found = rec.id.clone() }
+        }
+    }
+    found
 }
 
 
@@ -464,7 +510,7 @@ priv fn read_resource(rt: Runtime, uri: str) -> str needs { std.sys.Process, std
 }
 
 priv fn write_http(conn: std.os.Fd, status: u16, ctype: str, body: str, extra: [(str, str)]) needs { std.os.Libc } {
-    let reason = if status == 200 { "OK" } else if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else if status == 413 { "Payload Too Large" } else if status == 421 { "Misdirected Request" } else { "Bad Request" }
+    let reason = if status == 200 { "OK" } else if status == 202 { "Accepted" } else if status == 401 { "Unauthorized" } else if status == 403 { "Forbidden" } else if status == 404 { "Not Found" } else if status == 413 { "Payload Too Large" } else if status == 421 { "Misdirected Request" } else if status == 500 { "Internal Server Error" } else { "Bad Request" }
     let head = "HTTP/1.1 "
     std.text.push_u64(mut head, status.to_u64())
     head.push(" ")

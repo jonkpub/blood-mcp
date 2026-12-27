@@ -1,0 +1,349 @@
+namespace blood_mcp
+
+pub const SCHEMA_VERSION: u64 = 2
+pub const DEMO_PROJECT_ID: str = "demo-synthetic"
+
+@derive(std.Json, Eq, Show)
+pub struct ProjectLimits {
+    pub max_files: u64 = 256
+    pub max_file_bytes: u64 = 65_536
+    pub max_snapshot_bytes: u64 = 2_097_152
+    pub max_history: u64 = 1_000
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClientMap {
+    pub label: str
+    pub review_ref: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ManifestFile {
+    pub path: str
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct ProjectManifest {
+    pub schema: u64 = 2
+    pub project_id: str
+    pub audience: str = "https://project.example.invalid/mcp"
+    pub roots: Vec<str> = []
+    pub extra_files: Vec<str> = []
+    pub clients: Vec<ClientMap> = []
+    pub limits: ProjectLimits = ProjectLimits {}
+    pub files: Vec<ManifestFile> = []
+    pub source: str = ""
+    pub reviewed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Project {
+    pub id: str
+    pub mode: str
+    pub audience: str
+    pub roots: Vec<str>
+    pub extra_files: Vec<str>
+    pub clients: Vec<ClientMap>
+    pub limits: ProjectLimits
+    pub exec_enabled: bool
+    pub schema: u64
+    pub manifest_sha256: str
+}
+
+pub fn demo_project() -> Project {
+    Project {
+        id: DEMO_PROJECT_ID,
+        mode: "demo",
+        audience: "https://project.example.invalid/mcp",
+        roots: ["research", "experiments", "components", "baseline"],
+        extra_files: [],
+        clients: [
+            ClientMap { label: "ClientA", review_ref: "refs/heads/review-clienta" },
+            ClientMap { label: "ClientB", review_ref: "refs/heads/review-clientb" },
+        ],
+        limits: ProjectLimits {},
+        exec_enabled: false,
+        schema: SCHEMA_VERSION,
+        manifest_sha256: SEED_PIN,
+    }
+}
+
+pub fn project_path(state: str) -> str {
+    join_path(state, "project.json")
+}
+
+pub fn schema_path(state: str) -> str {
+    join_path(state, "schema.json")
+}
+
+pub fn load_project(state: str) -> Project needs { std.sys.Fs, Native } fails { Rejected } {
+    let path = project_path(state)
+    let _ = std.sys.Fs.lstat(path) catch { _ => return demo_project() }
+    let raw = read_private(path, 65_536)?
+    let parsed = std.json.decode<ProjectManifest>(bytes_to_str(raw)?) catch { _ => fail reject("invalid project registration") }
+    project_from_manifest(parsed, sha256_hex(raw.view_of())?, "registered")?
+}
+
+pub fn project_from_manifest(manifest: ProjectManifest, digest: str, mode: str) -> Project fails { Rejected } {
+    require(manifest.schema == SCHEMA_VERSION, "unsupported project schema")?
+    require(project_id_ok(manifest.project_id), "invalid project id")?
+    require(manifest.audience.starts_with("https://") && manifest.audience.ends_with("/mcp"), "invalid audience")?
+    require(manifest.roots.len() >= 1 && manifest.roots.len() <= 16, "invalid path allowlist")?
+    for r in manifest.roots {
+        require(root_ok(r), "invalid path allowlist")?
+        require(r != "private" && r != "credentials" && r != "secrets", "private material refused")?
+    }
+    for extra in manifest.extra_files {
+        require(extra_file_ok(extra), "unreviewed path")?
+    }
+    require(manifest.clients.len() >= 1 && manifest.clients.len() <= 8, "invalid client mapping")?
+    let seen = Map.new<str, bool>()
+    for c in manifest.clients {
+        require(c.label == "ClientA" || c.label == "ClientB" || label_ok(c.label), "invalid client mapping")?
+        require(!seen.contains(c.label), "invalid client mapping")?
+        seen.insert(c.label.clone(), true)
+    }
+    require(manifest.limits.max_files >= 1 && manifest.limits.max_files <= MAX_FILES, "invalid limits")?
+    require(manifest.limits.max_file_bytes >= 1 && manifest.limits.max_file_bytes <= MAX_FILE_BYTES, "invalid limits")?
+    Project {
+        id: manifest.project_id.clone(),
+        mode: mode.clone(),
+        audience: manifest.audience.clone(),
+        roots: manifest.roots.clone(),
+        extra_files: manifest.extra_files.clone(),
+        clients: manifest.clients.clone(),
+        limits: manifest.limits.clone(),
+        exec_enabled: false,
+        schema: manifest.schema,
+        manifest_sha256: digest.clone(),
+    }
+}
+
+pub fn write_demo_registration(state: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let body = "{\"schema\":2,\"project_id\":\"demo-synthetic\",\"audience\":\"https://project.example.invalid/mcp\",\"roots\":[\"research\",\"experiments\",\"components\",\"baseline\"],\"extra_files\":[],\"clients\":[{\"label\":\"ClientA\",\"review_ref\":\"refs/heads/review-clienta\"},{\"label\":\"ClientB\",\"review_ref\":\"refs/heads/review-clientb\"}],\"limits\":{\"max_files\":256,\"max_file_bytes\":65536,\"max_snapshot_bytes\":2097152,\"max_history\":1000},\"files\":[],\"source\":\"\",\"reviewed\":true,\"mode\":\"demo\"}"
+    write_private_text(project_path(state), body)?
+    write_schema(state, SCHEMA_VERSION, "demo")?
+}
+
+pub fn write_schema(state: str, version: u64, mode: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let s = "{\"version\":"
+    std.text.push_u64(mut s, version)
+    s.push(",\"mode\":")
+    s.push(std.json.encode(mode))
+    s.push(",\"blood\":\"0.0.25\",\"psychoscript\":\"0.21.0\"}")
+    write_private_text(schema_path(state), s)?
+}
+
+pub fn read_schema_version(state: str) -> u64 needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(schema_path(state), 4096) catch { _ => return 1 }
+    let text = data.to_str() ?? ""
+    if text.contains("\"version\":2") { return 2 }
+    1
+}
+
+pub fn store_exists(state: str) -> bool needs { std.sys.Fs } {
+    let repo = join_path(state, "review.git")
+    let _ = std.sys.Fs.lstat(repo) catch { _ => return false }
+    true
+}
+
+pub fn path_ok_project(project: Project, path: str, edit: bool) -> bool {
+    if extra_listed(project, path) { return extra_file_ok(path) }
+    if path.len() < 3 || path.len() > 220 { return false }
+    let parts = path.split("/")
+    if parts.len() < 2 || parts.len() > 10 { return false }
+    let root = parts[0]
+    let allowed = root_listed(project, root) && (root != "baseline" || !edit)
+    if !allowed { return false }
+    for x in parts {
+        if !component_ok_public(x) { return false }
+        if forbidden_project_name(ascii_lower_pub(x)) { return false }
+    }
+    allowed_suffix_public(parts[parts.len() - 1]) || parts[parts.len() - 1] == "AGENTS.md" || parts[parts.len() - 1] == "package.blood"
+}
+
+pub fn validate_project_files(project: Project, files: Vec<FileRec>) fails { Rejected } {
+    require(files.len() <= project.limits.max_files, "size limit")?
+    let total = 0
+    let seen = Map.new<str, bool>()
+    for f in files {
+        require(path_ok_project(project, f.path, false), "protected or unknown root")?
+        require(f.data.len() <= project.limits.max_file_bytes, "size limit")?
+        require(!f.data.contains("\0"), "invalid request")?
+        require(!looks_private_material(f.path, f.data), "private material refused")?
+        total += f.data.len()
+        let lower = ascii_lower_pub(f.path)
+        require(!seen.contains(lower), "path collision")?
+        seen.insert(lower, true)
+    }
+    require(total <= project.limits.max_snapshot_bytes, "size limit")?
+}
+
+pub fn load_registered_files(manifest: ProjectManifest) -> Vec<FileRec> needs { std.sys.Fs, Native } fails { Rejected } {
+    require(manifest.reviewed, "unreviewed manifest")?
+    require(manifest.source.len() > 0, "missing registration source")?
+    require(!manifest.source.contains(".."), "unreviewed path")?
+    require(source_dir_ok(manifest.source), "registration source must be a real directory")?
+    let files = Vec.new<FileRec>()
+    for item in manifest.files {
+        require(item.sha256.len() == 64 && is_hex64(item.sha256), "bad manifest hash")?
+        require(!item.path.contains("..") && !item.path.starts_with("/"), "unreviewed path")?
+        let path = join_path(manifest.source, item.path)
+        refuse_symlink_path(manifest.source, item.path)?
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, manifest.limits.max_file_bytes) catch { _ => fail reject("missing registered file") }
+        require(sha256_hex(data.view_of())? == item.sha256, "registered hash mismatch")?
+        files.push(FileRec { path: item.path.clone(), data: bytes_to_str(data)? })
+    }
+    let project = project_from_manifest(manifest, "0", "registered")?
+    validate_project_files(project, files)?
+    files
+}
+
+pub fn register_project(state: str, manifest_path: str) -> Store needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+    require(!store_exists(state), "refusing to reinitialize an existing store")?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, 65_536) catch { _ => fail reject("missing registration manifest") }
+    let manifest = std.json.decode<ProjectManifest>(bytes_to_str(raw)?) catch { _ => fail reject("invalid registration manifest") }
+    require(manifest.reviewed, "unreviewed manifest")?
+    let files = load_registered_files(manifest)?
+    let made = Native.mkdir_0700(std.bytes.of_str(state))
+    require(made == 0 || made == 1, "cannot create state")?
+    let _ = Native.chmod(std.bytes.of_str(state), 0o700)
+    require(Native.private_dir(std.bytes.of_str(state)) == 0, "state directory must be private")?
+    let repo = join_path(state, "review.git")
+    git_init(repo)?
+    let oid = commit_files(repo, files, .None, register_message(manifest.project_id))?
+    git_ok(repo, ["update-ref", MAIN_REF, oid.clone(), "0000000000000000000000000000000000000000"])?
+    for c in manifest.clients {
+        let reference = if c.review_ref.len() > 0 { c.review_ref.clone() } else { client_ref(c.label) }
+        git_ok(repo, ["update-ref", reference, oid.clone(), "0000000000000000000000000000000000000000"])?
+    }
+    git_ok(repo, ["update-ref", "refs/heads/approved", oid.clone(), "0000000000000000000000000000000000000000"])?
+    git_ok(repo, ["update-ref", "refs/heads/review", oid.clone(), "0000000000000000000000000000000000000000"])?
+    write_private_bytes(project_path(state), raw)?
+    write_schema(state, SCHEMA_VERSION, "registered")?
+    let key = load_or_create_hmac(state, true)?
+    let project = load_project(state)?
+    Store { root: state.clone(), repo, home: "", main: oid, hmac_key: key, project }
+}
+
+priv fn register_message(project_id: str) -> str {
+    let m = "reviewed registration "
+    m.push(project_id)
+    m
+}
+
+priv fn project_id_ok(id: str) -> bool {
+    if id.len() < 3 || id.len() > 64 { return false }
+    for c in id.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn root_ok(root: str) -> bool {
+    if root.len() < 2 || root.len() > 32 { return false }
+    component_ok_public(root)
+}
+
+priv fn label_ok(label: str) -> bool {
+    if label.len() < 2 || label.len() > 32 { return false }
+    for c in label.chars() {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn extra_file_ok(path: str) -> bool {
+    path == "package.blood" || path == "workspace.blood" || path == "AGENTS.md" || path == "package.lock"
+}
+
+priv fn extra_listed(project: Project, path: str) -> bool {
+    for e in project.extra_files { if e == path { return true } }
+    false
+}
+
+priv fn root_listed(project: Project, root: str) -> bool {
+    for r in project.roots { if r == root { return true } }
+    false
+}
+
+pub fn component_ok_public(x: str) -> bool {
+    if x.len() == 0 || x.len() > 80 { return false }
+    if x.ends_with(".") || x.contains("..") { return false }
+    let i: u64 = 0
+    for c in std.text.chars(x) {
+        let first = i == 0
+        let alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        let extra = c == '.' || c == '_' || c == '-'
+        if first && !alnum { return false }
+        if !first && !(alnum || extra) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn ascii_lower_pub(s: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) {
+        if c >= 'A' && c <= 'Z' {
+            let b = std.bytes.Bytes.new()
+            b.push_byte((c + 32).to_u8())
+            out.push(b.to_str() ?? "")
+        } else {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(c.to_u8())
+            out.push(b.to_str() ?? "")
+        }
+    }
+    out
+}
+
+priv fn forbidden_project_name(lower: str) -> bool {
+    lower == "node_modules" || lower == "data" || lower == "weights" || lower == "models" || lower == "compiler" || lower == "private" || lower == "credentials" || lower == "secrets" || lower == "labels.json" || lower == "private.json" || lower == ".env" || lower.ends_with(".pem") || lower.ends_with(".key")
+}
+
+pub fn allowed_suffix_public(name: str) -> bool {
+    name.ends_with(".blood") || name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".ts") || name.ends_with(".py") || name.ends_with(".css") || name.ends_with(".html") || name.ends_with(".md") || name.ends_with(".json") || name.ends_with(".txt") || name.ends_with(".in") || name.ends_with(".sh") || name.ends_with(".toml") || name.ends_with("-LICENSE")
+}
+
+priv fn looks_private_material(path: str, data: str) -> bool {
+    let lower = ascii_lower_pub(path)
+    if lower.contains("private") || lower.contains("credential") || lower.contains("secret") { return true }
+    let text = std.text.lower(data)
+    text.contains("begin private key") || text.contains("begin rsa private key")
+}
+
+priv fn source_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return false }
+    st.nlink >= 1
+}
+
+priv fn refuse_symlink_path(root: str, rel: str) needs { std.sys.Fs } fails { Rejected } {
+    let parts = rel.split("/")
+    let cur = root.clone()
+    for p in parts {
+        cur = join_path(cur, p)
+        let entries_parent = std.path.parent(cur) ?? root
+        let listed = std.sys.Fs.list(entries_parent) catch { _ => fail reject("unreviewed path") }
+        for e in listed {
+            if e.name == p && e.kind is .Symlink { fail reject("symlink refused") }
+        }
+    }
+}
+
+pub fn write_private_text(path: str, text: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    write_private_bytes(path, std.bytes.of_str(text))?
+}
+
+pub fn write_private_bytes(path: str, data: [u8]) needs { std.sys.Fs, Native } fails { Rejected } {
+    std.sys.Fs.write_durable(path, data, .Stable) catch { _ => fail reject("cannot write private file") }
+    let _ = Native.chmod(std.bytes.of_str(path), 0o600)
+}
+
+pub fn resolve_project_revision(store: Store, label: str, revision: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
+    // Guessed revisions from another project are unknown here because history is store-local.
+    resolve_revision(store, label, revision)?
+}

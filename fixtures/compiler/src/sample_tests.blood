@@ -1,0 +1,5 @@
+namespace sample
+
+test "synthetic fixture adds" {
+    assert 1 + 1 == 2
+}

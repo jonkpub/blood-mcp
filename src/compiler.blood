@@ -1,0 +1,372 @@
+namespace blood_mcp
+
+pub const BLOOD_PIN: str = "0.0.25"
+pub const PSYCHOSCRIPT_PIN: str = "0.21.0"
+pub const COMPILER_TIMEOUT_NS: u64 = 12_000_000_000
+pub const COMPILER_OUTPUT_CAP: u64 = 32_768
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CheckArgs {
+    pub revision: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ShowArgs {
+    pub symbol: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GuideArgsTopic {
+    pub topic: str = "overview"
+}
+
+@derive(std.Json)
+struct BloodCheckJson {
+    ok: bool = false
+    diagnostics: Vec<str> = []
+    error: str = ""
+    message: str = ""
+}
+
+@derive(std.Json)
+struct BloodShowJson {
+    ok: bool = false
+    name: str = ""
+    sig: str = ""
+    doc: str = ""
+    error: str = ""
+    message: str = ""
+}
+
+@derive(std.Json)
+struct BloodGuideJson {
+    topic: str = ""
+    text: str = ""
+    error: str = ""
+    message: str = ""
+}
+
+@derive(std.Json)
+struct BloodVersionJson {
+    ok: bool = false
+    version: str = ""
+}
+
+pub fn blood_check(mut rt: Runtime, revision: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
+    let started = std.sys.Clock.now()
+    let rev = resolve_revision(rt.store, rt.principal.identity.label, revision)?
+    let files = cached_snapshot(mut rt, rev)?
+    let work = materialize_snapshot(rt.store, rev, files)?
+    let version = pinned_blood_version()?
+    let out = run_blood(work, ["--json", "check"], COMPILER_TIMEOUT_NS)?
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000
+    if out.timed_out {
+        fail reject_code("tool_timeout", "compiler timed out")
+    }
+    if out.kind == "tool_failure" || out.stdout.contains("no_project") || out.stderr.contains("no_project") {
+        let s = "{\"revision\":"
+        s.push(std.json.encode(rev))
+        s.push(",\"toolchain\":")
+        s.push(std.json.encode(version))
+        s.push(",\"ok\":false,\"kind\":\"no_project\",\"diagnostics\":[],\"executed\":false}")
+        return s
+    }
+    let parsed = std.json.decode<BloodCheckJson>(out.stdout) catch { _ => BloodCheckJson { ok: out.code == 0, diagnostics: [out.stdout.clone()], error: "", message: "" } }
+    if parsed.diagnostics.len() == 0 && parsed.message.len() > 0 {
+        parsed.diagnostics.push(parsed.message.clone())
+    }
+    let s = "{\"revision\":"
+    s.push(std.json.encode(rev))
+    s.push(",\"toolchain\":")
+    s.push(std.json.encode(version))
+    s.push(",\"psychoscript\":")
+    s.push(std.json.encode(PSYCHOSCRIPT_PIN))
+    s.push(",\"elapsed_ms\":")
+    std.text.push_u64(mut s, elapsed)
+    s.push(",\"ok\":")
+    s.push(if parsed.ok { "true" } else { "false" })
+    s.push(",\"kind\":")
+    s.push(if parsed.ok { "\"clean\"" } else { "\"compile_error\"" })
+    s.push(",\"diagnostics\":[")
+    let n: u64 = 0
+    for d in parsed.diagnostics {
+        if n > 0 { s.push(",") }
+        s.push(diagnostic_json(d, work))
+        n += 1
+        if n == 50 { break }
+    }
+    s.push("],\"executed\":false}")
+    bound_output(s)
+}
+
+pub fn blood_show(symbol: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Rejected } {
+    require(symbol_ok(symbol), "invalid request")?
+    let started = std.sys.Clock.now()
+    let version = pinned_blood_version()?
+    let out = run_blood_global(["show", "--sig", "--docs", "--json", symbol.clone()], COMPILER_TIMEOUT_NS)?
+    if out.timed_out { fail reject_code("tool_timeout", "compiler timed out") }
+    let parsed = std.json.decode<BloodShowJson>(out.stdout) catch { _ => fail reject_code("tool_failure", "compiler output unreadable") }
+    require(parsed.ok, parsed.message)?
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000
+    let s = "{\"symbol\":"
+    s.push(std.json.encode(parsed.name))
+    s.push(",\"signature\":")
+    s.push(std.json.encode(parsed.sig))
+    s.push(",\"docs\":")
+    s.push(std.json.encode(bound_text(parsed.doc, 8_192)))
+    s.push(",\"toolchain\":")
+    s.push(std.json.encode(version))
+    s.push(",\"elapsed_ms\":")
+    std.text.push_u64(mut s, elapsed)
+    s.push("}")
+    bound_output(s)
+}
+
+pub fn blood_guide(topic: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Rejected } {
+    let chosen = if topic.len() == 0 { "overview" } else { topic.clone() }
+    require(guide_topic_ok(chosen), "invalid request")?
+    let started = std.sys.Clock.now()
+    let version = pinned_blood_version()?
+    let out = run_blood_global(["guide", chosen.clone(), "--json"], COMPILER_TIMEOUT_NS)?
+    if out.timed_out { fail reject_code("tool_timeout", "compiler timed out") }
+    let parsed = std.json.decode<BloodGuideJson>(out.stdout) catch { _ => fail reject_code("tool_failure", "compiler output unreadable") }
+    require(parsed.error.len() == 0, parsed.message)?
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000
+    let s = "{\"topic\":"
+    s.push(std.json.encode(if parsed.topic.len() > 0 { parsed.topic } else { chosen }))
+    s.push(",\"text\":")
+    s.push(std.json.encode(bound_text(parsed.text, 16_384)))
+    s.push(",\"toolchain\":")
+    s.push(std.json.encode(version))
+    s.push(",\"elapsed_ms\":")
+    std.text.push_u64(mut s, elapsed)
+    s.push("}")
+    bound_output(s)
+}
+
+pub fn pinned_blood_version() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Rejected } {
+    let out = run_blood_global(["--version", "--json"], 3_000_000_000)?
+    let parsed = std.json.decode<BloodVersionJson>(out.stdout) catch { _ => fail reject_code("tool_failure", "blood version unavailable") }
+    require(parsed.version == BLOOD_PIN, "blood version mismatch")?
+    parsed.version
+}
+
+pub struct CmdOut {
+    pub stdout: str
+    pub stderr: str
+    pub code: i32
+    pub timed_out: bool
+    pub kind: str
+}
+
+priv fn run_blood(cwd: str, args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Rejected } {
+    run_blood_in(cwd, args, timeout_ns, false)?
+}
+
+priv fn run_blood_global(args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Rejected } {
+    run_blood_in("", args, timeout_ns, false)?
+}
+
+pub fn run_blood_in(cwd: str, args: Vec<str>, timeout_ns: u64, isolated: bool) -> CmdOut needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Rejected } {
+    let bin = blood_bin()?
+    let cmd = if isolated {
+        let u = std.sys.command("/usr/bin/unshare")
+        std.sys.arg(mut u, "--user")
+        std.sys.arg(mut u, "--map-root-user")
+        std.sys.arg(mut u, "--net")
+        std.sys.arg(mut u, "--pid")
+        std.sys.arg(mut u, "--fork")
+        std.sys.arg(mut u, "--mount-proc")
+        std.sys.arg(mut u, "--ipc")
+        std.sys.arg(mut u, "--uts")
+        std.sys.arg(mut u, "--kill-child")
+        std.sys.arg(mut u, bin)
+        u
+    } else {
+        std.sys.command(bin)
+    }
+    for a in args {
+        require(!a.starts_with("-") || allowed_flag(a), "invalid request")?
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd.clone()) }
+    cmd.env = .Some(compiler_env(cwd))
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail reject_code("tool_failure", "compiler unavailable")
+        std.sys.Nonzero { output } => output
+    }
+    let stdout = bound_text(out.stdout, COMPILER_OUTPUT_CAP)
+    let stderr = bound_text(out.stderr, 4_096)
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        _ => 1
+    }
+    let kind = if out.timed_out { "timeout" } else if code == 2 { "tool_failure" } else { "ok" }
+    CmdOut { stdout, stderr, code, timed_out: out.timed_out, kind }
+}
+
+priv fn allowed_flag(a: str) -> bool {
+    a == "--json" || a == "--sig" || a == "--docs" || a == "--version" || a == "--all-reaching" || a == "-k" || a == "--target" || a == "-o" || a == "--list"
+}
+
+priv fn blood_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Rejected } {
+    if std.sys.Env.var_non_empty("BLOOD_MCP_BLOOD") is .Some(p) {
+        require(!p.contains(".."), "invalid request")?
+        return p
+    }
+    if std.sys.Fs.exists("/home/ubuntu/.blood/bin/blood") catch { _ => false } { return "/home/ubuntu/.blood/bin/blood" }
+    if std.sys.Fs.exists("/usr/local/bin/blood") catch { _ => false } { return "/usr/local/bin/blood" }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.len() > 0 {
+        let p = join_path(join_path(home, ".blood"), "bin/blood")
+        if std.sys.Fs.exists(p) catch { _ => false } { return p }
+    }
+    fail reject_code("tool_failure", "blood 0.0.25 is not installed")
+}
+
+priv fn compiler_env(cwd: str) -> Vec<str> {
+    let env = Vec.new<str>()
+    env.push("PATH=/usr/bin:/bin:/usr/local/bin")
+    if cwd.len() > 0 {
+        let home = "HOME="
+        home.push(cwd)
+        home.push("-db")
+        env.push(home)
+    } else {
+        env.push("HOME=/tmp")
+    }
+    env.push("LC_ALL=C")
+    env.push("BLOOD_NO_VERDICT_CACHE=1")
+    if cwd.len() > 0 {
+        let db = "BLOOD_DB="
+        db.push(cwd)
+        db.push("-db")
+        env.push(db)
+    }
+    env
+}
+
+pub fn materialize_snapshot(store: Store, rev: str, files: Vec<FileRec>) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    let root = join_path(store.root, "compiler-cache")
+    let _ = Native.mkdir_0700(std.bytes.of_str(root))
+    let work = join_path(root, rev)
+    let _ = Native.mkdir_0700(std.bytes.of_str(work))
+    let db = work.clone()
+    db.push("-db")
+    let _ = Native.mkdir_0700(std.bytes.of_str(db))
+    for f in files {
+        require(!f.path.contains("..") && !f.path.starts_with("/"), "unreviewed path")?
+        write_nested(work, f.path, f.data)?
+    }
+    work
+}
+
+priv fn write_nested(root: str, rel: str, data: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let parts = rel.split("/")
+    let cur = root.clone()
+    let i: u64 = 0
+    for p in parts {
+        if i + 1 == parts.len() {
+            let path = join_path(cur, p)
+            std.sys.Fs.write_durable(path, std.bytes.of_str(data), .Stable) catch { _ => fail reject("compiler snapshot unavailable") }
+        } else {
+            cur = join_path(cur, p)
+            let _ = Native.mkdir_0700(std.bytes.of_str(cur))
+        }
+        i += 1
+    }
+}
+
+priv fn diagnostic_json(raw: str, work: str) -> str {
+    let redacted = redact_paths(raw, work)
+    let s = "{\"severity\":\"error\",\"code\":"
+    s.push(std.json.encode(diag_code(redacted)))
+    s.push(",\"file\":")
+    s.push(std.json.encode(diag_file(redacted)))
+    s.push(",\"line\":")
+    std.text.push_u64(mut s, diag_line(redacted))
+    s.push(",\"column\":")
+    std.text.push_u64(mut s, diag_col(redacted))
+    s.push(",\"excerpt\":")
+    s.push(std.json.encode(bound_text(redacted, 1_024)))
+    s.push("}")
+    s
+}
+
+priv fn diag_code(raw: str) -> str {
+    if raw.contains("type_mismatch") { return "type_mismatch" }
+    if raw.contains("syntax_error") { return "syntax_error" }
+    if raw.contains("unbound_name") { return "unbound_name" }
+    if raw.contains("no_project") { return "no_project" }
+    "check"
+}
+
+priv fn diag_file(raw: str) -> str {
+    let at = raw.find(" at ") catch { _ => return "" }
+    let rest = raw[at + 4..raw.len()]
+    let cut = rest.find(" ") catch { _ => rest.len() }
+    let loc = rest[0..cut].clone()
+    let colon = loc.find(":") catch { _ => loc.len() }
+    loc[0..colon].clone()
+}
+
+priv fn diag_line(raw: str) -> u64 {
+    let file = diag_file(raw)
+    if file.len() == 0 { return 0 }
+    let needle = file.clone()
+    needle.push(":")
+    let at = raw.find(needle) catch { _ => return 0 }
+    let rest = raw[at + needle.len()..raw.len()]
+    let colon = rest.find(":") catch { _ => return 0 }
+    std.num.parse_u64(rest[0..colon]) ?? 0
+}
+
+priv fn diag_col(raw: str) -> u64 {
+    let file = diag_file(raw)
+    if file.len() == 0 { return 0 }
+    let needle = file.clone()
+    needle.push(":")
+    let at = raw.find(needle) catch { _ => return 0 }
+    let rest = raw[at + needle.len()..raw.len()]
+    let colon = rest.find(":") catch { _ => return 0 }
+    let after = rest[colon + 1..rest.len()]
+    let end = after.find(" ") catch { _ => after.len() }
+    let trimmed = after[0..end].clone()
+    let paren = trimmed.find("(") catch { _ => trimmed.len() }
+    std.num.parse_u64(trimmed[0..paren]) ?? 0
+}
+
+priv fn redact_paths(raw: str, work: str) -> str {
+    let out = raw.replace(work, ".")
+    out.replace("/home/", "[redacted]/")
+}
+
+priv fn symbol_ok(symbol: str) -> bool {
+    if symbol.len() < 1 || symbol.len() > 120 { return false }
+    if symbol.starts_with("-") { return false }
+    for c in symbol.chars() {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' 
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn guide_topic_ok(topic: str) -> bool {
+    topic == "overview" || topic == "std" || topic == "language" || topic == "ownership" || topic == "effects" || topic == "bytes" || topic == "packages" || topic == "concurrency" || topic == "testing" || topic == "ui" || topic == "perf" || topic == "ffi" || topic == "style" || topic == "naming" || topic == "traps" || topic == "upgrading" || topic == "list"
+}
+
+pub fn bound_output(s: str) -> str {
+    bound_text(s, COMPILER_OUTPUT_CAP)
+}
+
+pub fn bound_text(s: str, cap: u64) -> str {
+    if s.len() <= cap { return s.clone() }
+    let end = s.floor_char_boundary(cap)
+    let out = s[0..end].clone()
+    out.push("…[truncated]")
+    out
+}

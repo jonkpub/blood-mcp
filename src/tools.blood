@@ -11,6 +11,8 @@ pub struct Runtime {
     pub cache: Map<str, Vec<FileRec>>
     pub transport: str
     pub peer: str
+    pub sessions: Map<str, SessionRec>
+    pub session_id: str
 }
 
 @derive(std.Json)
@@ -65,7 +67,7 @@ struct PathRev { path: str, revision: str = "" }
 @std.Json(deny_unknown_fields)
 struct CallerArgs { name: str, path: str, revision: str = "" }
 
-pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     require(tool_allowed(rt.principal, name), "permission denied")?
     if rt.http { recheck_principal(mut rt.auth, rt.store.root, rt.principal.clone())? }
     let lock_path = join_path(rt.store.root, "bridge.lock")
@@ -80,7 +82,7 @@ pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str need
     result
 }
 
-priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "intent")
     let outcome = try { dispatch_inner(mut rt, name, arguments_raw)? } catch {
         err => {
@@ -92,7 +94,7 @@ priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str n
     outcome
 }
 
-priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     let label = rt.principal.identity.label.clone()
     if name == "projects" {
         let _ = std.json.decode<EmptyArgs>(raw) catch { _ => fail reject("invalid request") }
@@ -152,7 +154,7 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
     }
     if name == "workspace_read" {
         let a = std.json.decode<ReadArgs>(raw) catch { _ => fail reject("invalid request") }
-        require(path_ok(a.path, false), "invalid request")?
+        require(path_ok_project(rt.store.project, a.path, false) || path_ok(a.path, false), "invalid request")?
         let rev = resolve_revision(rt.store, label, a.revision)?
         require(path_allowed(rt.principal, a.path, false), "permission denied")?
         let files = cached_snapshot(mut rt, rev)?
@@ -244,7 +246,67 @@ priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.
         let a = std.json.decode<ReviewQueryArgs>(raw) catch { _ => fail reject("invalid request") }
         return review_query(mut rt, a)?
     }
+    if name == "blood_check" {
+        let a = std.json.decode<CheckArgs>(raw) catch { _ => fail reject("invalid request") }
+        return blood_check(mut rt, a.revision)?
+    }
+    if name == "blood_show" {
+        let a = std.json.decode<ShowArgs>(raw) catch { _ => fail reject("invalid request") }
+        return blood_show(a.symbol)?
+    }
+    if name == "blood_guide" {
+        let a = std.json.decode<GuideArgsTopic>(raw) catch { _ => fail reject("invalid request") }
+        return blood_guide(a.topic)?
+    }
+    if name == "check_agents_md" {
+        let a = std.json.decode<AgentsCheckArgs>(raw) catch { _ => fail reject("invalid request") }
+        return check_agents_md(mut rt, a)?
+    }
+    if name == "compare_agents_md" {
+        let a = std.json.decode<AgentsCompareArgs>(raw) catch { _ => fail reject("invalid request") }
+        return compare_agents_md(a)?
+    }
+    if name == "blood_test" {
+        let a = std.json.decode<ExecArgs>(raw) catch { _ => fail reject("invalid request") }
+        return blood_exec(mut rt, "test", a)?
+    }
+    if name == "blood_build" {
+        let a = std.json.decode<ExecArgs>(raw) catch { _ => fail reject("invalid request") }
+        return blood_exec(mut rt, "build", a)?
+    }
+    if name == "blood_wasm" {
+        let a = std.json.decode<ExecArgs>(raw) catch { _ => fail reject("invalid request") }
+        return blood_exec(mut rt, "wasm", a)?
+    }
+    if name == "workspace_events" {
+        let a = std.json.decode<EventArgs>(raw) catch { _ => fail reject("invalid request") }
+        return read_events(rt.store, label, a.cursor)?
+    }
+    if name == "task_status" {
+        let a = std.json.decode<TaskArgs>(raw) catch { _ => fail reject("invalid request") }
+        return task_status(rt.store, a)?
+    }
     fail reject("unknown tool")
+}
+
+priv fn task_status(store: Store, args: TaskArgs) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    require(is_hex64(args.job), "invalid request")?
+    if args.cancel {
+        return cancel_job_public(store, args.job)?
+    }
+    let path = join_path(join_path(store.root, "jobs"), args.job)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) catch { _ => fail reject("unknown task") }
+    bytes_to_str(data)?
+}
+
+priv fn cancel_job_public(store: Store, job: str) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    let body = "{\"job\":"
+    body.push(std.json.encode(job.clone()))
+    body.push(",\"status\":\"cancelled\"}")
+    let dir = join_path(store.root, "jobs")
+    let _ = Native.mkdir_0700(std.bytes.of_str(dir))
+    write_private_text(join_path(dir, job), body)?
+    body
 }
 
 @derive(std.Json)
@@ -461,7 +523,7 @@ pub fn cached_snapshot(mut rt: Runtime, rev: str) -> Vec<FileRec> needs { std.sy
 }
 
 pub fn path_allowed(principal: Principal, path: str, edit: bool) -> bool {
-    if !path_ok(path, edit) { return false }
+    if !(path_ok(path, edit) || tree_path_ok(path)) { return false }
     let prefixes = if edit { principal.write_prefixes.clone() } else { principal.read_prefixes.clone() }
     if prefixes.len() == 0 { return true }
     for p in prefixes {
@@ -566,6 +628,16 @@ priv fn catalog_for_all() -> mcp.Catalog fails { mcp.Error } {
         tool("workspace_changes", "Cursor feed of this client's review revisions.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"cursor\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
         tool("workspace_branch", "Create or select a named review branch.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":32},\"from\":{\"type\":\"string\",\"maxLength\":40}}}", false, false)?,
         tool("workspace_review_query", "Run a read-only PsychoScript review over one pinned revision.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"script\"],\"properties\":{\"revision\":{\"type\":\"string\",\"maxLength\":40},\"script\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4000}}}", true, false)?,
+        tool("blood_check", "Blood 0.0.25 diagnostics from a frozen review snapshot.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
+        tool("blood_show", "Installed compiler signature and docs for one symbol.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"symbol\"],\"properties\":{\"symbol\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120}}}", true, false)?,
+        tool("blood_guide", "Installed Blood guide topic.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"topic\":{\"type\":\"string\",\"maxLength\":32}}}", true, false)?,
+        tool("check_agents_md", "Review AGENTS.md text or a snapshot path without executing instructions.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}}}", true, false)?,
+        tool("compare_agents_md", "Compare two AGENTS.md revisions as inline text.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"before\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"}}}", true, false)?,
+        tool("workspace_events", "Scoped durable event feed with replay cursor.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"cursor\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
+        tool("task_status", "Look up or cancel a durable job.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"job\"],\"properties\":{\"job\":{\"type\":\"string\"},\"cancel\":{\"type\":\"boolean\"}}}", true, false)?,
+        tool("blood_test", "Opt-in sandboxed Blood tests. Disabled unless isolation is available.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"},\"cancel\":{\"type\":\"boolean\"},\"job\":{\"type\":\"string\"}}}", false, true)?,
+        tool("blood_build", "Opt-in sandboxed native build.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"}}}", false, true)?,
+        tool("blood_wasm", "Opt-in sandboxed WASM build.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"}}}", false, true)?,
         ],
         resources: .Dynamic,
         resource_templates: [
