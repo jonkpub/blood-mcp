@@ -25,13 +25,14 @@ pub fn check_agents_md(mut rt: Runtime, args: AgentsCheckArgs) -> str needs { st
         require(args.path.len() > 0, "invalid request")?
         require(!args.path.contains("..") && !args.path.starts_with("/"), "symlink or traversal refused")?
         require(args.path.ends_with("AGENTS.md"), "invalid request")?
+        require(path_allowed(rt.principal, args.path, false), "permission denied")?
         file_map_get(files, args.path) ?? fail reject("invalid request")
     }
     let own = score_agents(text)
     let inherited = Vec.new<str>()
     let ancestors = Vec.new<str>()
     if args.path.len() > 0 && args.text.trim().len() == 0 {
-        collect_ancestors(files, args.path, mut inherited, mut ancestors, mut own)
+        collect_ancestors(visible_files(files, rt.principal, false), args.path, mut inherited, mut ancestors, mut own)
     }
     encode_agents(rev, own, inherited, ancestors)
 }
