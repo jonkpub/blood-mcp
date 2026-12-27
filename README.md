@@ -25,6 +25,7 @@ This is a reference, not a production-hosted service. Register real project data
 Requires Blood 0.0.25, Clang, Git, OpenSSL development headers, and SQLite development headers.
 
 ```sh
+blood pkg fetch
 blood check
 blood test --all-reaching
 blood build blood_mcp.main -o ./blood-mcp
@@ -37,9 +38,10 @@ umask 077
 export BLOOD_MCP_HOME="$PWD"
 ./blood-mcp init /path/to/new-private-state
 ./blood-mcp stdio /path/to/new-private-state --client ClientA
+# Explicit trusted owner-only local write enablement: add --allow-write.
 ```
 
-`--client` is a local queue and review-branch namespace, not authentication. Keep the coordinator and private state under a separate OS identity from untrusted agent processes.
+`--client` is a local queue and review-branch namespace, not authentication. Local STDIO defaults to read-only. `--allow-write` is an operator flag, not authentication, and cannot secure an otherwise unrestricted same-OS-user agent. Keep the coordinator and private state under a separate OS identity from untrusted agent processes.
 
 Owner coordinator (JSON on stdin):
 
@@ -64,8 +66,8 @@ Keep the server on loopback. Terminate TLS in front of it.
   "issuer": "https://issuer.example.invalid/",
   "resource": "https://project.example.invalid/mcp",
   "clients": [
-    {"label":"ClientA","subject":"<immutable-subject>","client_id":"<registered-client-a>","role":"member"},
-    {"label":"ClientB","subject":"<immutable-subject>","client_id":"<registered-client-b>","role":"viewer"}
+    {"label":"ClientA","subject":"<immutable-subject>","client_id":"<registered-client-a>","scopes":["blood.read","blood.write"]},
+    {"label":"ClientB","subject":"<immutable-subject>","client_id":"<registered-client-b>","scopes":["blood.read"]}
   ],
   "keys": [
     {"kid":"k1","pem":"public.pem"}
@@ -73,7 +75,7 @@ Keep the server on loopback. Terminate TLS in front of it.
 }
 ```
 
-Tokens must be RS256 `at+jwt` with exact issuer and audience, `sub`, `client_id`, `exp`, `iat`, `jti`, and a scope containing at least `blood.read`. Optional scopes: `blood.write`, `blood.guidance`. Lifetime must be ≤ 15 minutes.
+The private state directory needs `oauth.json`, the issuer RSA public key, and `revoked.txt`. Tokens must be RS256 `at+jwt` with exact issuer and audience, `sub`, `client_id`, `exp`, `iat`, `jti`, and a scope containing `blood.read`. Optional scopes are `blood.write` and `blood.guidance`, only when that client's configured ceiling allows them. Unknown, wildcard, duplicate, write-only, and escalated scopes fail closed. Missing client `scopes` default to read-only. Lifetime must be ≤ 15 minutes.
 
 Revocation: `revoked.txt` holds SHA-256 hex of JTIs, one per line. Malformed lines fail closed. Disable a client without restart by adding `ClientA` or `ClientB` to `disabled.txt`.
 
@@ -81,4 +83,10 @@ Revocation: `revoked.txt` holds SHA-256 hex of JTIs, one per line. Malformed lin
 ./blood-mcp http /path/to/new-private-state --port 8716
 ```
 
-See [IROH.md](IROH.md), [OPENCODE.md](OPENCODE.md), and [CRYPTO.md](CRYPTO.md).
+## Scope and rotation hardening
+
+Local STDIO and absent per-client OAuth scopes default to read-only. HTTP authentication requires the exact project audience and `blood.read`. The owner must explicitly list each client permission in `oauth.json`. A token may add `blood.write` or `blood.guidance` only when that client's ceiling allows it. A valid read-only client can see tool descriptions, but `workspace_apply`, `propose`, `workspace_revert`, and `agent_guidance_submit` are rejected before mutation. Guidance submit is allowed with `blood.write` or the separate `blood.guidance` scope when the ceiling includes it.
+
+The Iroh client needs a real 15-minute-or-shorter access token from the existing OAuth issuer. The adapter reloads the owner-protected token file every request, so rotation works without restarting the STDIO session. Use a provider-supported OAuth client or vault integration. Never turn a user session or arbitrary provider token into a project token. No OAuth refresh implementation or token endpoint is invented here. The adapter does not silently retry writes.
+
+See [IROH.md](IROH.md), [OPENCODE.md](OPENCODE.md), [CRYPTO.md](CRYPTO.md), and [iroh-adapter/README.md](iroh-adapter/README.md).

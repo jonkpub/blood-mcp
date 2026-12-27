@@ -7,6 +7,7 @@ pub struct OauthClient {
     pub client_id: str
     pub role: str = "member"
     pub disabled: bool = false
+    pub scopes: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -65,6 +66,9 @@ pub fn auth_load(state: str) -> AuthState needs { std.sys.Fs, Native } fails { R
     let raw = read_private(join_path(state, "oauth.json"), 16_384)?
     let oauth = std.json.decode<OauthFile>(bytes_to_str(raw)?) catch { _ => fail reject("invalid oauth configuration") }
     require(oauth.clients.len() >= 1 && oauth.clients.len() <= 8, "invalid oauth configuration")?
+    for c in oauth.clients {
+        let _ = client_ceiling(c.scopes.clone())?
+    }
     let pems = Map.new<str, str>()
     let default_pem = ""
     if oauth.keys.len() == 0 {
@@ -150,12 +154,11 @@ pub fn verify_bearer(mut auth: AuthState, state: str, token: str) -> Principal n
     for d in auth.disabled { require(d != client.label, "unauthorized")? }
     let jti_hash = sha256_hex(std.bytes.of_str(claims.jti))?
     for r in auth.revoked { require(r != jti_hash, "unauthorized")? }
-    let scopes = claims.scope.split(" ")
-    require(scopes.len() >= 1, "unauthorized")?
+    let scopes = parse_scopes(claims.scope)?
+    let ceiling = client_ceiling(client.scopes)?
     for s in scopes {
-        require(s == "blood.read" || s == "blood.write" || s == "blood.guidance", "unauthorized")?
+        require(has_scope(ceiling, s), "unauthorized")?
     }
-    require(has_scope(scopes, "blood.read"), "unauthorized")?
     Principal {
         identity: Identity { kind: "oauth", subject: claims.sub, client_id: claims.client_id, label: client.label },
         scopes,
@@ -200,22 +203,53 @@ priv fn pad_b64(s: str) -> str {
     out
 }
 
-pub fn local_principal(label: str) -> Principal {
+pub fn parse_scopes(raw: str) -> Vec<str> fails { Rejected } {
+    let scopes = raw.split(" ")
+    require(scopes.len() >= 1, "unauthorized")?
+    let seen = Map.new<str, bool>()
+    for s in scopes {
+        require(s == "blood.read" || s == "blood.write" || s == "blood.guidance", "unauthorized")?
+        require(!seen.contains(s), "unauthorized")?
+        seen.insert(s.clone(), true)
+    }
+    require(has_scope(scopes, "blood.read"), "unauthorized")?
+    scopes
+}
+
+pub fn client_ceiling(configured: Vec<str>) -> Vec<str> fails { Rejected } {
+    if configured.len() == 0 {
+        let only: Vec<str> = ["blood.read"]
+        return only
+    }
+    parse_scopes(join_scopes(configured))?
+}
+
+priv fn join_scopes(scopes: Vec<str>) -> str {
+    let out = ""
+    for i in 0..scopes.len() {
+        if i > 0 { out.push(" ") }
+        out.push(scopes[i])
+    }
+    out
+}
+
+pub fn local_principal(label: str, allow_write: bool) -> Principal {
+    let scopes: Vec<str> = if allow_write { ["blood.read", "blood.write", "blood.guidance"] } else { ["blood.read"] }
     Principal {
         identity: Identity { kind: "local-stdio", subject: "local", client_id: label.clone(), label: label.clone() },
-        scopes: ["blood.read", "blood.write", "blood.guidance"],
-        role: "admin",
+        scopes,
+        role: if allow_write { "admin" } else { "viewer" },
         exp: 0,
         jti_hash: "",
     }
 }
 
 pub fn tool_allowed(principal: Principal, tool: str) -> bool {
-    let read = tool == "projects" || tool == "read_artifact" || tool == "workspace_list" || tool == "workspace_history" || tool == "workspace_read" || tool == "workspace_search" || tool == "workspace_diff" || tool == "workspace_preview" || tool == "workspace_symbols" || tool == "workspace_callers" || tool == "workspace_diagnostics" || tool == "agent_status"
+    let read = tool == "projects" || tool == "read_artifact" || tool == "workspace_list" || tool == "workspace_history" || tool == "workspace_read" || tool == "workspace_search" || tool == "workspace_diff" || tool == "workspace_preview" || tool == "workspace_symbols" || tool == "workspace_callers" || tool == "workspace_diagnostics" || tool == "agent_status" || tool == "agent_guidance_status"
     let write = tool == "workspace_apply" || tool == "workspace_revert" || tool == "propose"
-    let guide = tool == "agent_guidance_submit" || tool == "agent_guidance_status"
+    let guide = tool == "agent_guidance_submit"
     if read { return has_scope(principal.scopes, "blood.read") }
-    if write { return has_scope(principal.scopes, "blood.write") && principal.role != "viewer" }
-    if guide { return has_scope(principal.scopes, "blood.guidance") && principal.role != "viewer" }
+    if write { return has_scope(principal.scopes, "blood.write") }
+    if guide { return has_scope(principal.scopes, "blood.write") || has_scope(principal.scopes, "blood.guidance") }
     false
 }

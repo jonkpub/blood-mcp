@@ -19,6 +19,7 @@ jobs:
       - name: Check, lint, test, build
         run: |
           blood --version
+          blood pkg fetch
           blood check
           blood lint || true
           blood test --all-reaching

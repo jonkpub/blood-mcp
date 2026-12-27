@@ -34,7 +34,16 @@ test "guidance scope is independent of write" {
         jti_hash: "",
     }
     assert tool_allowed(guide, "agent_guidance_submit")
+    assert tool_allowed(guide, "agent_guidance_status")
     assert !tool_allowed(guide, "workspace_apply")
+}
+
+test "stdio without allow-write is read-only" {
+    let local = local_principal("ClientA", false)
+    assert tool_allowed(local, "workspace_list")
+    assert !tool_allowed(local, "workspace_apply")
+    let writer = local_principal("ClientA", true)
+    assert tool_allowed(writer, "workspace_apply")
 }
 
 test "path property samples reject traversal" (seed: u64, mut random: std.Tape) {

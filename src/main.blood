@@ -22,7 +22,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net,
             std.sys.Stdio.write_out("\n") ?? ()
             0
         } else if mode == "stdio" {
-            run_stdio(state, home, client_flag(args))
+            run_stdio(state, home, client_flag(args), allow_write_flag(args))
         } else if mode == "http" {
             run_http(state, home, port_flag(args))
         } else if mode == "agent-coordinator" {
@@ -45,6 +45,11 @@ priv fn client_flag(args: Vec<str>) -> str {
     "ClientA"
 }
 
+priv fn allow_write_flag(args: Vec<str>) -> bool {
+    for a in args { if a == "--allow-write" { return true } }
+    false
+}
+
 priv fn port_flag(args: Vec<str>) -> u16 {
     let i: u64 = 0
     while i + 1 < args.len() {
@@ -56,7 +61,7 @@ priv fn port_flag(args: Vec<str>) -> u16 {
     8716
 }
 
-priv fn boot(state: str, home: str, http: bool, label: str) -> Runtime needs { std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
+priv fn boot(state: str, home: str, http: bool, label: str, allow_write: bool) -> Runtime needs { std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
     let store = open_store(state, home, false)?
     recover_proposals(state)?
     let inbox = inbox_open(state)?
@@ -67,13 +72,13 @@ priv fn boot(state: str, home: str, http: bool, label: str) -> Runtime needs { s
         inbox,
         audit: audit_open(state),
         auth,
-        principal: local_principal(label),
+        principal: local_principal(label, allow_write),
         http,
     }
 }
 
-priv fn run_stdio(state: str, home: str, label: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
-    let rt = boot(state, home, false, label) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
+priv fn run_stdio(state: str, home: str, label: str, allow_write: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let rt = boot(state, home, false, label, allow_write) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     let catalog = catalog() catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     let config = mcp.Session.Config.new("Blood Review", "3.0.0")
     config.max_message_bytes = MAX_STDIO_LINE
@@ -137,7 +142,7 @@ priv fn stdio_resources(rt: Runtime) -> mcp.Page<mcp.Resource> needs { std.sys.P
 }
 
 priv fn run_http(state: str, home: str, port: u16) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc, Native } {
-    let rt = boot(state, home, true, "ClientA") catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
+    let rt = boot(state, home, true, "ClientA", false) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     let host = rt.auth.oauth.resource.split("/")
     // resource is https://host/mcp
     let hostname = if host.len() >= 3 { host[2].clone() } else { "project.example.invalid" }
