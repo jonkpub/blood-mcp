@@ -216,6 +216,7 @@ pub async fn serve(
 }
 
 async fn request(conn: &Connection, pull: &Pull) -> Result<Vec<u8>> {
+    transport::sample(conn);
     let mut wire = PREFIX.to_vec();
     serde_json::to_writer(&mut wire, pull)?;
     let (mut tx, mut rx) = conn.open_bi().await?;

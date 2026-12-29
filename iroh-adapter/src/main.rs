@@ -1,4 +1,5 @@
 mod blobs;
+mod transport;
 use anyhow::{anyhow, bail, Result};
 use iroh::{Endpoint, EndpointId, EndpointAddr, SecretKey, endpoint::{presets, Connection}};
 use serde::{Deserialize, Serialize};
@@ -316,6 +317,7 @@ fn mint_pair(state: &str, client: &str, label: &str) -> Result<()> {
 }
 
 async fn dispatch(conn: &Connection, token: &str, protocol: &str, message: Value) -> Result<Reply> {
+    transport::sample(conn);
     let (mut send, mut recv) = timeout(DEADLINE, conn.open_bi()).await??;
     let b = serde_json::to_vec(&Request { token: token.to_string(), protocol: protocol.to_string(), message })?;
     if b.len() > MAX { bail!("request too large") }
