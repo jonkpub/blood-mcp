@@ -1,0 +1,1477 @@
+namespace blood_mcp
+
+// Isolated native metadata prototype. See MESH_DESIGN.md for trust boundaries.
+// Wire requests alone cannot authorize readiness. Only synthetic tests currently
+// supply a separate observation to the private transition function.
+// No transport binding, provider API, project access or effect execution here.
+
+pub const MESH_SCHEMA_VERSION: u64 = 1
+pub const MESH_LAYOUT_VERSION: u64 = 5
+pub const MESH_MAX_MAILBOX: u64 = 64
+pub const MESH_MAX_TTL_S: i64 = 300
+pub const MESH_WAKE_MAX_TTL_S: i64 = 120
+pub const MESH_MAX_CLOCK_SKEW_S: i64 = 30
+pub const MESH_MAX_LEASE_TTL_S: i64 = 600
+// Wake delivery budget constants (PR #11 `iroh-adapter/RECOVERY.md` / `WakeBudget`, distinct from reconnect)
+pub const MESH_WAKE_COOLDOWN_S: i64 = 15
+pub const MESH_WAKE_MAX_ATTEMPTS: u64 = 5
+pub const MESH_WAKE_WINDOW_S: i64 = 120
+pub const MESH_WAKE_RETRY_HINT_MAX_S: i64 = 120
+pub const MESH_WAKE_JITTER_CAP_S: i64 = 30
+// Reconnect backoff constants (distinct from wake delivery)
+pub const MESH_BACKOFF_BASE_MS: i64 = 1_000
+pub const MESH_BACKOFF_MAX_MS: i64 = 60_000
+pub const MESH_MAX_RECONNECT_ATTEMPTS: u64 = 5
+
+pub const MESH_SESSION_LIVE_READY: str = "live_ready"
+pub const MESH_SESSION_WAKING_UNVERIFIED: str = "waking_unverified"
+pub const MESH_SESSION_HIBERNATING: str = "hibernating"
+pub const MESH_SESSION_DISCONNECTED: str = "disconnected_resumable"
+pub const MESH_SESSION_TERMINATED: str = "terminated"
+pub const MESH_SESSION_UNAVAILABLE: str = "unavailable"
+
+@derive(std.Json, Eq, Show)
+pub struct MeshEnvelope {
+    pub version: u64 = 1
+    pub kind: str
+    pub resource_hash: str
+    pub principal_hash: str
+    pub session_id: str = ""
+    pub op_id: str = ""
+    pub wake_id: str = ""
+    pub nonce: str
+    pub issued_at: i64
+    pub expires_at: i64
+    pub expected_epoch: u64 = 0
+    pub lease_ttl_s: i64 = 0
+    pub deadline_s: i64 = 0
+    pub checkpoint_seq: u64 = 0
+    pub checkpoint_digest: str = ""
+    pub read_proof_digest: str = ""
+    pub provider_class: str = ""
+    pub provider_receipt_digest: str = ""
+    pub reconnect_attempt: u64 = 0
+    pub worker_present: bool = true
+    pub launcher_present: bool = true
+    pub wake_http_status: i64 = 0
+    pub wake_delivered: bool = false
+    pub wake_retry_after_s: i64 = -1
+    pub revision_digest: str = ""
+    pub request_digest: str = ""
+    pub receipt_digest: str = ""
+    pub outcome: str = ""
+    pub kid: str
+    pub sig_b64url: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+struct MeshCanonicalBody {
+    version: u64
+    kind: str
+    resource_hash: str
+    principal_hash: str
+    session_id: str
+    op_id: str
+    wake_id: str
+    nonce: str
+    issued_at: i64
+    expires_at: i64
+    expected_epoch: u64
+    lease_ttl_s: i64
+    deadline_s: i64
+    checkpoint_seq: u64
+    checkpoint_digest: str
+    read_proof_digest: str
+    provider_class: str
+    provider_receipt_digest: str
+    reconnect_attempt: u64
+    worker_present: bool
+    launcher_present: bool
+    wake_http_status: i64
+    wake_delivered: bool
+    wake_retry_after_s: i64
+    revision_digest: str
+    request_digest: str
+    receipt_digest: str
+    outcome: str
+    kid: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshReceiptBody {
+    pub version: u64 = 1
+    pub resource_hash: str
+    pub principal_hash: str
+    pub op_id: str
+    pub request_digest: str
+    pub revision_digest: str
+    pub receipt_digest: str
+    pub outcome: str
+    pub settled_epoch: u64
+    pub settled_at: i64
+    pub coord_kid: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshReceipt {
+    pub body: MeshReceiptBody
+    pub sig_b64url: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshPrincipalReg {
+    pub principal_hash: str
+    pub kid: str
+    pub public_pem: str
+    pub scopes: Vec<str>
+    pub revoked: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshMailboxItem {
+    pub op_id: str
+    pub wake_id: str
+    pub principal_hash: str
+    pub revision_digest: str
+    pub request_digest: str
+    pub state: str
+    pub claim_epoch: u64
+    pub deadline_s: i64
+    pub outcome: str
+    pub receipt_digest: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshEventPayload {
+    pub kind: str
+    pub principal_hash: str = ""
+    pub session_id: str = ""
+    pub session_state: str = ""
+    pub provider_class: str = ""
+    pub provider_receipt_digest: str = ""
+    pub checkpoint_seq: u64 = 0
+    pub checkpoint_digest: str = ""
+    pub read_proof_digest: str = ""
+    pub reconnect_attempt: u64 = 0
+    pub wake_at: i64 = 0
+    pub wake_attempts: u64 = 0
+    pub wake_window_deadline: i64 = 0
+    pub wake_next_at: i64 = 0
+    pub wake_stopped: bool = false
+    pub op_id: str = ""
+    pub wake_id: str = ""
+    pub epoch: u64 = 0
+    pub lease_until: i64 = 0
+    pub deadline_s: i64 = 0
+    pub revision_digest: str = ""
+    pub request_digest: str = ""
+    pub receipt_digest: str = ""
+    pub outcome: str = ""
+    pub settled_at: i64 = 0
+    pub coord_kid: str = ""
+    pub sig_b64url: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshState {
+    pub layout_version: u64 = 5
+    pub seq: u64 = 0
+    pub epoch: u64 = 0
+    pub holder: str = ""
+    pub lease_until: i64 = 0
+    pub session_id: str = ""
+    pub session_state: str = "waking_unverified"
+    pub provider_class: str = ""
+    pub ack_checkpoint_seq: u64 = 0
+    pub ack_checkpoint_digest: str = ""
+    pub ack_checkpoint_epoch: u64 = 0
+    pub ready_epoch: u64 = 0
+    pub ready_read_proof_digest: str = ""
+    pub feedback_nonce: str = ""
+    pub feedback_principal: str = ""
+    pub last_wake_at: i64 = 0
+    pub wake_attempts: u64 = 0
+    pub wake_window_deadline: i64 = 0
+    pub wake_next_at: i64 = 0
+    pub wake_stopped: bool = false
+    pub reconnect_attempts: u64 = 0
+    pub cancel_gen: u64 = 0
+    pub mailbox: Vec<MeshMailboxItem> = []
+    pub receipts: Vec<MeshReceipt> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshCheckpoint {
+    pub layout_version: u64
+    pub seq: u64
+    pub state: MeshState
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshStepResult {
+    pub ok: bool
+    pub idempotent_replay: bool
+    pub ready: bool
+    pub epoch: u64
+    pub seq: u64
+    pub holder: str
+    pub lease_until: i64
+    pub session_id: str
+    pub session_state: str
+    pub ack_checkpoint_seq: u64
+    pub ack_checkpoint_digest: str
+    pub ready_epoch: u64
+    pub last_wake_at: i64
+    pub wake_attempts: u64
+    pub wake_window_deadline: i64
+    pub wake_next_at: i64
+    pub wake_stopped: bool
+    pub reconnect_attempts: u64
+    pub requires_provider_restart: bool
+    pub retry_after_ms: i64
+    pub next_alarm_ms: i64
+    pub receipt: Option<MeshReceipt>
+}
+
+pub struct MeshPolicy {
+    pub compiled: Option<ps.Compiled>
+}
+
+pub struct MeshCoordinator {
+    pub db: i64
+    pub resource_hash: str
+    pub coord_kid: str
+    pub coord_priv_pem: str
+    pub coord_pub_pem: str
+    pub principals: Vec<MeshPrincipalReg>
+    pub policy: MeshPolicy
+}
+
+@derive(std.Json)
+struct MeshEventRow {
+    seq: i64
+    payload: str
+}
+
+@derive(std.Json)
+struct MeshCheckpointRow {
+    layout_version: i64
+    seq: i64
+    payload: str
+}
+
+@derive(std.Json)
+struct MeshCountRow {
+    n: i64
+}
+
+pub fn mesh_policy_load(home: str) -> MeshPolicy needs { std.sys.Fs } {
+    let path = join_path(home, "policy/mesh.js")
+    let src = std.sys.Fs.read_text_os(std.path.OsPath.from_str(path)) catch { _ => return MeshPolicy { compiled: .None } }
+    match ps.compile_script(ps.Script { name: "mesh.js", code: src }, false, .Some(65_536)) {
+        .Ok(compiled) => MeshPolicy { compiled: .Some(compiled) },
+        .Err(_) => MeshPolicy { compiled: .None },
+    }
+}
+
+pub fn mesh_policy_check_raw(policy: MeshPolicy, raw_json: str) -> bool needs { std.sys.Clock } fails { Rejected } {
+    let compiled = policy.compiled ?? fail reject("mesh policy unavailable")
+    provide { ps.NoHost, ps.InternalSecrets } {
+        let spec = ps.run_spec_default()
+        spec.limits.timeout_ms = .Some(500)
+        spec.limits.max_steps = .Some(200_000)
+        spec.limits.max_source_bytes = .Some(65_536)
+        spec.limits.max_heap_bytes = .Some(8_388_608)
+        spec.limits.max_output_bytes = .Some(65_536)
+        spec.limits.max_result_bytes = .Some(16_384)
+        spec.globals = [
+            ps.Global.Value { name: "ENVELOPE", value: ps.str(raw_json) },
+        ]
+        let out = ps.run_pure_compiled(spec, compiled)
+        match out.result {
+            .Done(value) => mesh_policy_value_ok(value)?,
+            .Failed(_) => fail reject("mesh opacity policy rejected envelope"),
+        }
+    }
+}
+
+priv fn mesh_policy_value_ok(value: ps.Value) -> bool fails { Rejected } {
+    match value {
+        .Object { keys, values } => {
+            let ok = false
+            let reason = "mesh opacity policy rejected envelope"
+            for i in 0..keys.len() {
+                if keys[i] == "ok" {
+                    match values[i] {
+                        .Bool { value } => { ok = value },
+                        _ => fail reject("mesh opacity policy rejected envelope"),
+                    }
+                } else if keys[i] == "reason" {
+                    match values[i] {
+                        .Str { value } => { reason = value.clone() },
+                        _ => {},
+                    }
+                }
+            }
+            require(ok, reason)?
+            true
+        }
+        _ => fail reject("mesh opacity policy rejected envelope"),
+    }
+}
+
+pub fn mesh_principal_hash(resource: str, subject: str, client_id: str, label: str, peer_id: str) -> str needs { Native } fails { Rejected } {
+    let material = "mesh-principal-v1|"
+    material.push(resource)
+    material.push("|")
+    material.push(subject)
+    material.push("|")
+    material.push(client_id)
+    material.push("|")
+    material.push(label)
+    material.push("|")
+    material.push(peer_id)
+    sha256_hex(std.bytes.of_str(material))?
+}
+
+pub fn mesh_resource_hash(resource: str) -> str needs { Native } fails { Rejected } {
+    let material = "mesh-resource-v1|"
+    material.push(resource)
+    sha256_hex(std.bytes.of_str(material))?
+}
+
+/// Computes bounded exponential backoff plus OpenSSL-SHA256-derived deterministic jitter
+/// strictly after a disconnect event (never used for periodic idle keepalives).
+/// Returns delay in milliseconds, bounded in `[base_ms, max_ms]`.
+pub fn mesh_reconnect_backoff_ms(attempt: u64, base_ms: i64, max_ms: i64, jitter_seed: str) -> i64 needs { Native } fails { Rejected } {
+    require(base_ms > 0 && max_ms >= base_ms, "invalid backoff bounds")?
+    let shift: u64 = if attempt > 6 { 6 } else { attempt }
+    let mult: i64 = 1
+    for _i in 0..shift {
+        mult = mult * 2
+    }
+    let exp_ms: i64 = base_ms * mult
+    if exp_ms > max_ms { exp_ms = max_ms }
+    let jitter_span: i64 = exp_ms / 4
+    if jitter_span <= 0 { return exp_ms }
+
+    let seed = "mesh-jitter-v1|"
+    seed.push(jitter_seed)
+    seed.push("|")
+    std.text.push_u64(mut seed, attempt)
+    let digest = std.bytes.Bytes.zeroed(32)
+    let slice = digest.slice_mut(0, 32)
+    require(Native.sha256(std.bytes.of_str(seed), mut slice) == 0, "jitter hash failed")?
+    let r: i64 = (slice[0].to_i64() * 16_777_216) + (slice[1].to_i64() * 65_536) + (slice[2].to_i64() * 256) + slice[3].to_i64()
+    if r < 0 { r = 0 - r }
+    let jitter: i64 = r % (jitter_span + 1)
+    let total: i64 = exp_ms + jitter
+    if total > max_ms { max_ms } else { total }
+}
+
+/// Computes #11 `WakeBudget.feedback` bounded jitter in seconds: `rand_in(0..=min(30, 2^attempts))`.
+priv fn mesh_wake_feedback_jitter_s(attempts: u64, jitter_seed: str) -> i64 needs { Native } fails { Rejected } {
+    let shift: u64 = if attempts > 5 { 5 } else { attempts }
+    let cap: i64 = 1
+    for _i in 0..shift {
+        cap = cap * 2
+    }
+    if cap > MESH_WAKE_JITTER_CAP_S { cap = MESH_WAKE_JITTER_CAP_S }
+    let seed = "mesh-wake-jitter-v1|"
+    seed.push(jitter_seed)
+    seed.push("|")
+    std.text.push_u64(mut seed, attempts)
+    let digest = std.bytes.Bytes.zeroed(32)
+    let slice = digest.slice_mut(0, 32)
+    require(Native.sha256(std.bytes.of_str(seed), mut slice) == 0, "wake jitter hash failed")?
+    let r: i64 = (slice[0].to_i64() * 16_777_216) + (slice[1].to_i64() * 65_536) + (slice[2].to_i64() * 256) + slice[3].to_i64()
+    if r < 0 { r = 0 - r }
+    r % (cap + 1)
+}
+
+pub fn mesh_canonical_request(env: MeshEnvelope) -> str {
+    let body = MeshCanonicalBody {
+        version: env.version,
+        kind: env.kind.clone(),
+        resource_hash: env.resource_hash.clone(),
+        principal_hash: env.principal_hash.clone(),
+        session_id: env.session_id.clone(),
+        op_id: env.op_id.clone(),
+        wake_id: env.wake_id.clone(),
+        nonce: env.nonce.clone(),
+        issued_at: env.issued_at,
+        expires_at: env.expires_at,
+        expected_epoch: env.expected_epoch,
+        lease_ttl_s: env.lease_ttl_s,
+        deadline_s: env.deadline_s,
+        checkpoint_seq: env.checkpoint_seq,
+        checkpoint_digest: env.checkpoint_digest.clone(),
+        read_proof_digest: env.read_proof_digest.clone(),
+        provider_class: env.provider_class.clone(),
+        provider_receipt_digest: env.provider_receipt_digest.clone(),
+        reconnect_attempt: env.reconnect_attempt,
+        worker_present: env.worker_present,
+        launcher_present: env.launcher_present,
+        wake_http_status: env.wake_http_status,
+        wake_delivered: env.wake_delivered,
+        wake_retry_after_s: env.wake_retry_after_s,
+        revision_digest: env.revision_digest.clone(),
+        request_digest: env.request_digest.clone(),
+        receipt_digest: env.receipt_digest.clone(),
+        outcome: env.outcome.clone(),
+        kid: env.kid.clone(),
+    }
+    let prefix = "blood-mesh-req-v1:"
+    prefix.push(std.json.encode(body))
+    prefix
+}
+
+pub fn mesh_canonical_receipt(body: MeshReceiptBody) -> str {
+    let prefix = "blood-mesh-rcpt-v1:"
+    prefix.push(std.json.encode(body))
+    prefix
+}
+
+priv fn mesh_b64url_decode(s: str) -> std.bytes.Bytes fails { Rejected } {
+    let decoded = std.enc.base64_decode_vec_with(std.bytes.of_str(s), .Url, .Lenient) catch {
+        _ => fail reject("invalid base64url")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(decoded)
+    out
+}
+
+pub fn mesh_sign_request(env: MeshEnvelope, priv_pem: str) -> MeshEnvelope needs { Native } fails { Rejected } {
+    let out = env.clone()
+    let msg = mesh_canonical_request(out.clone())
+    let sig = std.bytes.Bytes.zeroed(512)
+    let slice = sig.slice_mut(0, 512)
+    let n = Native.rs256_sign(std.bytes.of_str(priv_pem), std.bytes.of_str(msg), mut slice)
+    require(n > 0, "request signing failed")?
+    out.sig_b64url = std.enc.base64_str(slice[0..n.to_u64()], .UrlNoPad)
+    out
+}
+
+pub fn mesh_verify_receipt(receipt: MeshReceipt, coord_pub_pem: str) -> bool needs { Native } fails { Rejected } {
+    require(receipt.sig_b64url.len() >= 32 && receipt.sig_b64url.len() <= 1024, "invalid receipt signature")?
+    let sig = mesh_b64url_decode(receipt.sig_b64url) catch { _ => return false }
+    let msg = mesh_canonical_receipt(receipt.body.clone())
+    Native.rs256_verify(std.bytes.of_str(coord_pub_pem), std.bytes.of_str(msg), sig.view_of()) == 1
+}
+
+priv fn mesh_sign_receipt(body: MeshReceiptBody, coord_priv_pem: str) -> MeshReceipt needs { Native } fails { Rejected } {
+    let msg = mesh_canonical_receipt(body.clone())
+    let sig = std.bytes.Bytes.zeroed(512)
+    let slice = sig.slice_mut(0, 512)
+    let n = Native.rs256_sign(std.bytes.of_str(coord_priv_pem), std.bytes.of_str(msg), mut slice)
+    require(n > 0, "receipt signing failed")?
+    MeshReceipt {
+        body: body.clone(),
+        sig_b64url: std.enc.base64_str(slice[0..n.to_u64()], .UrlNoPad),
+    }
+}
+
+pub fn mesh_state_empty() -> MeshState {
+    MeshState {
+        layout_version: MESH_LAYOUT_VERSION,
+        seq: 0,
+        epoch: 0,
+        holder: "",
+        lease_until: 0,
+        session_id: "",
+        session_state: MESH_SESSION_WAKING_UNVERIFIED,
+        provider_class: "",
+        ack_checkpoint_seq: 0,
+        ack_checkpoint_digest: "",
+        ack_checkpoint_epoch: 0,
+        ready_epoch: 0,
+        ready_read_proof_digest: "",
+        last_wake_at: 0,
+        wake_attempts: 0,
+        wake_window_deadline: 0,
+        wake_next_at: 0,
+        wake_stopped: false,
+        reconnect_attempts: 0,
+        cancel_gen: 0,
+        mailbox: [],
+        receipts: [],
+    }
+}
+
+/// Pure deterministic event reducer (minimal Blood 0.0.26 design).
+/// Neither spawn (`lease_claimed` / `running`), wake delivery (`session_woke` / `delivered`),
+/// reconnect (`session_reconnected`), nor restart (`provider_restarted`) sets `live_ready`
+/// or resets wake/reconnect retry budgets; ONLY `readiness_verified` after an authenticated
+/// checkpoint read marks `live_ready` and resets budgets (preserving host cooldown across generations).
+pub fn mesh_reduce(st_in: MeshState, seq: u64, ev: MeshEventPayload) -> MeshState {
+    let st = st_in.clone()
+    st.seq = seq
+    if ev.kind == "lease_claimed" {
+        // Running/spawn NEVER implies readiness and NEVER resets wake or reconnect budgets.
+        st.epoch = ev.epoch
+        st.feedback_nonce = ""
+        st.feedback_principal = ""
+        st.holder = ev.principal_hash.clone()
+        st.lease_until = ev.lease_until
+        if ev.session_id.len() > 0 { st.session_id = ev.session_id.clone() }
+        if ev.provider_class.len() > 0 { st.provider_class = ev.provider_class.clone() }
+        st.session_state = MESH_SESSION_WAKING_UNVERIFIED
+    } else if ev.kind == "lease_expired" {
+        st.holder = ""
+        st.lease_until = 0
+        if st.session_state == MESH_SESSION_LIVE_READY || st.session_state == MESH_SESSION_WAKING_UNVERIFIED {
+            st.session_state = MESH_SESSION_DISCONNECTED
+        }
+    } else if ev.kind == "readiness_verified" {
+        // ONLY authenticated checkpoint read resets wake delivery & reconnect budgets,
+        // while preserving host cooldown (`last_wake_at` / `wake_next_at`) across generations.
+        st.session_state = MESH_SESSION_LIVE_READY
+        st.ready_epoch = ev.epoch
+        st.ready_read_proof_digest = ev.read_proof_digest.clone()
+        st.feedback_nonce = ""
+        st.wake_attempts = 0
+        st.wake_window_deadline = 0
+        st.wake_stopped = false
+        st.reconnect_attempts = 0
+    } else if ev.kind == "session_hibernated" {
+        st.holder = ""
+        st.lease_until = 0
+        st.session_state = MESH_SESSION_HIBERNATING
+    } else if ev.kind == "session_woke" {
+        // Wake delivery consumes wake budget (5 / 120s), sets 15s host cooldown, NEVER marks ready,
+        // and NEVER resets wake or reconnect budgets.
+        if st.session_state == MESH_SESSION_HIBERNATING || st.session_state == MESH_SESSION_DISCONNECTED {
+            st.session_state = MESH_SESSION_WAKING_UNVERIFIED
+        }
+        st.session_id = ev.session_id.clone()
+        st.feedback_nonce = ev.wake_id.clone()
+        st.feedback_principal = ev.principal_hash.clone()
+        st.last_wake_at = ev.wake_at
+        st.wake_attempts = ev.wake_attempts
+        st.wake_window_deadline = ev.wake_window_deadline
+        st.wake_next_at = ev.wake_next_at
+    } else if ev.kind == "wake_delivered" {
+        st.feedback_nonce = ""
+    } else if ev.kind == "wake_feedback_applied" {
+        st.feedback_nonce = ""
+        // Delivery feedback NEVER resets wake_attempts or reconnect_attempts; null/invalid hint stops wake.
+        st.wake_attempts = ev.wake_attempts
+        st.wake_next_at = ev.wake_next_at
+        st.wake_stopped = ev.wake_stopped
+    } else if ev.kind == "session_disconnected" {
+        st.holder = ""
+        st.lease_until = 0
+        st.reconnect_attempts = ev.reconnect_attempt
+        if ev.reconnect_attempt >= MESH_MAX_RECONNECT_ATTEMPTS {
+            st.session_state = MESH_SESSION_TERMINATED
+        } else {
+            st.session_state = MESH_SESSION_DISCONNECTED
+        }
+    } else if ev.kind == "session_reconnected" {
+        // Distinct from wake delivery: acquires fenced epoch in waking_unverified, NEVER resets
+        // wake or reconnect budgets (only `readiness_verified` resets budgets).
+        st.epoch = ev.epoch
+        st.feedback_nonce = ""
+        st.feedback_principal = ""
+        st.holder = ev.principal_hash.clone()
+        st.lease_until = ev.lease_until
+        if ev.session_id.len() > 0 { st.session_id = ev.session_id.clone() }
+        st.session_state = MESH_SESSION_WAKING_UNVERIFIED
+    } else if ev.kind == "session_terminated" {
+        st.holder = ""
+        st.lease_until = 0
+        st.session_state = MESH_SESSION_TERMINATED
+        if ev.provider_class.len() > 0 { st.provider_class = ev.provider_class.clone() }
+    } else if ev.kind == "session_unavailable" {
+        // Both worker and launcher absent -> explicitly unavailable, never ready.
+        st.holder = ""
+        st.lease_until = 0
+        st.session_state = MESH_SESSION_UNAVAILABLE
+        if ev.provider_class.len() > 0 { st.provider_class = ev.provider_class.clone() }
+    } else if ev.kind == "provider_restarted" {
+        // Spawn/restart via authorized provider API enters waking_unverified, NEVER live_ready,
+        // and does NOT reset wake/reconnect budgets until `readiness_verified` succeeds.
+        st.epoch = ev.epoch
+        st.feedback_nonce = ""
+        st.feedback_principal = ""
+        st.holder = ev.principal_hash.clone()
+        st.lease_until = ev.lease_until
+        st.session_id = ev.session_id.clone()
+        if ev.provider_class.len() > 0 { st.provider_class = ev.provider_class.clone() }
+        st.session_state = MESH_SESSION_WAKING_UNVERIFIED
+        st.last_wake_at = ev.wake_at
+        st.wake_next_at = ev.wake_next_at
+    } else if ev.kind == "checkpoint_acked" {
+        st.ack_checkpoint_seq = ev.checkpoint_seq
+        st.ack_checkpoint_digest = ev.checkpoint_digest.clone()
+        st.ack_checkpoint_epoch = ev.epoch
+    } else if ev.kind == "op_enqueued" {
+        let exists = false
+        for i in 0..st.mailbox.len() {
+            if st.mailbox[i].op_id == ev.op_id && st.mailbox[i].principal_hash == ev.principal_hash {
+                exists = true
+            }
+        }
+        if !exists {
+            st.mailbox.push(MeshMailboxItem {
+                op_id: ev.op_id.clone(),
+                wake_id: ev.wake_id.clone(),
+                principal_hash: ev.principal_hash.clone(),
+                revision_digest: ev.revision_digest.clone(),
+                request_digest: ev.request_digest.clone(),
+                state: "queued",
+                claim_epoch: 0,
+                deadline_s: ev.deadline_s,
+                outcome: "",
+                receipt_digest: "",
+            })
+        }
+    } else if ev.kind == "op_started" {
+        for i in 0..st.mailbox.len() {
+            if st.mailbox[i].op_id == ev.op_id && st.mailbox[i].principal_hash == ev.principal_hash {
+                st.mailbox[i].state = "in_flight"
+                st.mailbox[i].claim_epoch = ev.epoch
+            }
+        }
+    } else if ev.kind == "op_cancelled" {
+        st.cancel_gen = st.cancel_gen + 1
+        for i in 0..st.mailbox.len() {
+            if st.mailbox[i].op_id == ev.op_id && st.mailbox[i].principal_hash == ev.principal_hash {
+                st.mailbox[i].state = "cancelled"
+                st.mailbox[i].outcome = "cancelled"
+            }
+        }
+    } else if ev.kind == "op_settled" {
+        for i in 0..st.mailbox.len() {
+            if st.mailbox[i].op_id == ev.op_id && st.mailbox[i].principal_hash == ev.principal_hash {
+                st.mailbox[i].state = "settled"
+                st.mailbox[i].outcome = ev.outcome.clone()
+                st.mailbox[i].receipt_digest = ev.receipt_digest.clone()
+            }
+        }
+        let found = false
+        for i in 0..st.receipts.len() {
+            if st.receipts[i].body.op_id == ev.op_id && st.receipts[i].body.principal_hash == ev.principal_hash {
+                found = true
+            }
+        }
+        if !found {
+            st.receipts.push(MeshReceipt {
+                body: MeshReceiptBody {
+                    version: MESH_SCHEMA_VERSION,
+                    resource_hash: ev.wake_id.clone(),
+                    principal_hash: ev.principal_hash.clone(),
+                    op_id: ev.op_id.clone(),
+                    request_digest: ev.request_digest.clone(),
+                    revision_digest: ev.revision_digest.clone(),
+                    receipt_digest: ev.receipt_digest.clone(),
+                    outcome: ev.outcome.clone(),
+                    settled_epoch: ev.epoch,
+                    settled_at: ev.settled_at,
+                    coord_kid: ev.coord_kid.clone(),
+                },
+                sig_b64url: ev.sig_b64url.clone(),
+            })
+        }
+    }
+    st
+}
+
+pub fn mesh_is_ready(st: MeshState, now_s: i64) -> bool {
+    st.lease_until > now_s && st.session_state == MESH_SESSION_LIVE_READY && st.epoch > 0 && st.ready_epoch == st.epoch && st.holder.len() > 0
+}
+
+/// Returns unsettled (`queued` or `in_flight`) mailbox items for crash recovery on wake.
+pub fn mesh_pending_effects(st: MeshState) -> Vec<MeshMailboxItem> {
+    let out = Vec.new<MeshMailboxItem>()
+    for item in st.mailbox {
+        if item.state == "queued" || item.state == "in_flight" {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Reconciles live worker in-flight op_ids against durable actor state.
+/// Any op_id that is cancelled, settled, or owned by a newer epoch must be aborted.
+pub fn mesh_reconcile_inflight(st: MeshState, worker_epoch: u64, active_ops: Vec<str>, now_s: i64) -> Vec<str> {
+    let to_cancel = Vec.new<str>()
+    for op_id in active_ops {
+        let keep = false
+        for item in st.mailbox {
+            if mesh_is_ready(st.clone(), now_s) && (item.deadline_s == 0 || now_s < item.deadline_s) && item.principal_hash == st.holder && item.op_id == op_id && item.state == "in_flight" && item.claim_epoch == worker_epoch && st.epoch == worker_epoch {
+                keep = true
+            }
+        }
+        if !keep {
+            to_cancel.push(op_id.clone())
+        }
+    }
+    to_cancel
+}
+
+/// Single-slot multiplexed alarm computation for a hibernating Durable Object.
+/// Returns earliest strictly future deadline (`> now_s`) in epoch milliseconds across active
+/// lease expiry and unsettled mailbox deadlines, or `0` when hibernating/terminated/unavailable/
+/// idle so the DO calls `deleteAlarm()` with zero periodic keepalive, zero alarm storms, and
+/// zero persistent sockets.
+pub fn mesh_next_alarm_ms(st: MeshState, now_s: i64) -> i64 {
+    if st.session_state == MESH_SESSION_HIBERNATING
+        || st.session_state == MESH_SESSION_TERMINATED
+        || st.session_state == MESH_SESSION_UNAVAILABLE
+    {
+        return 0
+    }
+    let earliest_s: i64 = 0
+    if st.holder.len() > 0 && st.lease_until > now_s {
+        earliest_s = st.lease_until
+    }
+    for item in st.mailbox {
+        if (item.state == "queued" || item.state == "in_flight") && item.deadline_s > now_s {
+            if earliest_s == 0 || item.deadline_s < earliest_s {
+                earliest_s = item.deadline_s
+            }
+        }
+    }
+    earliest_s * 1000
+}
+
+pub fn mesh_open(
+    db_path: str,
+    resource: str,
+    coord_kid: str,
+    coord_priv_pem: str,
+    coord_pub_pem: str,
+    principals: Vec<MeshPrincipalReg>,
+    policy: MeshPolicy,
+) -> MeshCoordinator needs { Native } fails { Rejected } {
+    require(Native.rsa_bits(std.bytes.of_str(coord_pub_pem)) >= 2048, "invalid coordinator public key")?
+    for p in principals {
+        require(is_hex64(p.principal_hash), "invalid principal hash")?
+        require(Native.rsa_bits(std.bytes.of_str(p.public_pem)) >= 2048, "invalid principal key")?
+    }
+    let db = Native.sqlite_open(std.bytes.of_str(db_path))
+    require(db != 0, "mesh database unavailable")?
+    let _ = Native.chmod(std.bytes.of_str(db_path), 0o600)
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS mesh_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL, settle_principal TEXT, settle_op_id TEXT)", "[]")?
+    sqlite_exec(db, "CREATE UNIQUE INDEX IF NOT EXISTS uniq_mesh_settle ON mesh_events (settle_principal, settle_op_id) WHERE settle_op_id IS NOT NULL", "[]")?
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS mesh_checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), layout_version INTEGER NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL)", "[]")?
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS mesh_nonces (principal_hash TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (principal_hash, nonce))", "[]")?
+    MeshCoordinator {
+        db,
+        resource_hash: mesh_resource_hash(resource)?,
+        coord_kid: coord_kid.clone(),
+        coord_priv_pem: coord_priv_pem.clone(),
+        coord_pub_pem: coord_pub_pem.clone(),
+        principals: principals.clone(),
+        policy: policy.clone(),
+    }
+}
+
+pub fn mesh_close(coord: MeshCoordinator) needs { Native } {
+    let _ = Native.sqlite_close(coord.db)
+}
+
+pub fn mesh_wake(db: i64) -> MeshState needs { Native } fails { Rejected } {
+    let st = mesh_state_empty()
+    let after_seq: i64 = 0
+    let cp_raw = sqlite_query(db, "SELECT layout_version, seq, payload FROM mesh_checkpoints WHERE id = 1", "[]")?
+    let cp_rows = std.json.decode<Vec<MeshCheckpointRow>>(cp_raw) catch { _ => [] }
+    if cp_rows.len() == 1 && cp_rows[0].layout_version.to_u64() == MESH_LAYOUT_VERSION {
+        let decoded = std.json.decode<MeshCheckpoint>(cp_rows[0].payload) catch { _ => MeshCheckpoint { layout_version: 0, seq: 0, state: mesh_state_empty() } }
+        if decoded.layout_version == MESH_LAYOUT_VERSION && decoded.state.layout_version == MESH_LAYOUT_VERSION && decoded.seq == decoded.state.seq && decoded.seq == cp_rows[0].seq.to_u64() {
+            st = decoded.state
+            after_seq = cp_rows[0].seq
+        }
+    }
+    let tail_params = "[$after_seq]"
+    let ev_raw = sqlite_query(db, "SELECT seq, payload FROM mesh_events WHERE seq > ? ORDER BY seq ASC", tail_params)?
+    let ev_rows = std.json.decode<Vec<MeshEventRow>>(ev_raw) catch { _ => fail reject("corrupt mesh event log") }
+    for row in ev_rows {
+        require(row.seq.to_u64() == st.seq + 1, "mesh event gap")?
+        let ev = std.json.decode<MeshEventPayload>(row.payload) catch { _ => fail reject("corrupt mesh event payload") }
+        st = mesh_reduce(st, row.seq.to_u64(), ev)
+    }
+    st
+}
+
+pub fn mesh_save_checkpoint(db: i64, st: MeshState) -> str needs { Native } fails { Rejected } {
+    let cp = MeshCheckpoint {
+        layout_version: MESH_LAYOUT_VERSION,
+        seq: st.seq,
+        state: st.clone(),
+    }
+    let payload = std.json.encode(cp)
+    let digest = sha256_hex(std.bytes.of_str(payload))?
+    let lv = MESH_LAYOUT_VERSION.to_i64()
+    let sq = st.seq.to_i64()
+    let params = "[$lv,$sq,"
+    params.push(std.json.encode(payload))
+    params.push("]")
+    sqlite_exec(db, "INSERT OR REPLACE INTO mesh_checkpoints (id, layout_version, seq, payload) VALUES (1, ?, ?, ?)", params)?
+    digest
+}
+
+priv fn mesh_append_event(db: i64, ev: MeshEventPayload, is_settle: bool) -> u64 needs { Native } fails { Rejected } {
+    let payload = std.json.encode(ev)
+    let params = "["
+    params.push(std.json.encode(ev.kind.clone()))
+    params.push(",")
+    params.push(std.json.encode(payload))
+    if is_settle {
+        params.push(",")
+        params.push(std.json.encode(ev.principal_hash.clone()))
+        params.push(",")
+        params.push(std.json.encode(ev.op_id.clone()))
+    } else {
+        params.push(",null,null")
+    }
+    params.push("]")
+    sqlite_exec(db, "INSERT INTO mesh_events (kind, payload, settle_principal, settle_op_id) VALUES (?, ?, ?, ?)", params)?
+    let row_raw = sqlite_query(db, "SELECT MAX(seq) AS n FROM mesh_events", "[]")?
+    let rows = std.json.decode<Vec<MeshCountRow>>(row_raw) catch { _ => fail reject("event seq unavailable") }
+    require(rows.len() == 1 && rows[0].n > 0, "event seq unavailable")?
+    rows[0].n.to_u64()
+}
+
+priv fn mesh_has_scope(scopes: Vec<str>, wanted: str) -> bool {
+    for s in scopes {
+        if s == wanted { return true }
+    }
+    false
+}
+
+priv fn mesh_required_scope(kind: str) -> str fails { Rejected } {
+    if kind == "wake_feedback" || kind == "mark_unavailable" || kind == "disconnect" || kind == "ack_checkpoint" {
+        return "mesh.lifecycle"
+    }
+    if kind == "claim" || kind == "wake" || kind == "hibernate" || kind == "reconnect" || kind == "verify_readiness" {
+        return "mesh.coordinate"
+    }
+    if kind == "enqueue" || kind == "start" || kind == "complete" || kind == "fail" {
+        return "mesh.execute"
+    }
+    if kind == "cancel" {
+        return "mesh.cancel"
+    }
+    if kind == "terminate" || kind == "provider_restart_ack" {
+        return "mesh.lifecycle"
+    }
+    fail reject("invalid mesh kind")
+}
+
+priv fn mesh_find_principal(principals: Vec<MeshPrincipalReg>, principal_hash: str) -> MeshPrincipalReg fails { Rejected } {
+    for p in principals {
+        if p.principal_hash == principal_hash { return p.clone() }
+    }
+    fail reject("unauthorized principal")
+}
+
+priv fn mesh_find_receipt(st: MeshState, principal_hash: str, op_id: str) -> Option<MeshReceipt> {
+    for r in st.receipts {
+        if r.body.principal_hash == principal_hash && r.body.op_id == op_id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+priv fn mesh_find_mailbox(st: MeshState, principal_hash: str, op_id: str) -> Option<MeshMailboxItem> {
+    for item in st.mailbox {
+        if item.principal_hash == principal_hash && item.op_id == op_id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv fn mesh_is_wake_kind(kind: str) -> bool {
+    kind == "wake" || kind == "wake_feedback" || kind == "reconnect" || kind == "provider_restart_ack"
+}
+
+priv fn mesh_wake_cooldown_until(st: MeshState) -> i64 {
+    let from_last: i64 = if st.last_wake_at > 0 { st.last_wake_at + MESH_WAKE_COOLDOWN_S } else { 0 }
+    if st.wake_next_at > from_last { st.wake_next_at } else { from_last }
+}
+
+priv fn mesh_result(
+    st: MeshState,
+    now_s: i64,
+    idempotent_replay: bool,
+    retry_after_ms: i64,
+    receipt: Option<MeshReceipt>,
+) -> MeshStepResult {
+    MeshStepResult {
+        ok: true,
+        idempotent_replay,
+        ready: mesh_is_ready(st.clone(), now_s),
+        epoch: st.epoch,
+        seq: st.seq,
+        holder: st.holder.clone(),
+        lease_until: st.lease_until,
+        session_id: st.session_id.clone(),
+        session_state: st.session_state.clone(),
+        ack_checkpoint_seq: st.ack_checkpoint_seq,
+        ack_checkpoint_digest: st.ack_checkpoint_digest.clone(),
+        ready_epoch: st.ready_epoch,
+        last_wake_at: st.last_wake_at,
+        wake_attempts: st.wake_attempts,
+        wake_window_deadline: st.wake_window_deadline,
+        wake_next_at: st.wake_next_at,
+        wake_stopped: st.wake_stopped,
+        reconnect_attempts: st.reconnect_attempts,
+        requires_provider_restart: st.session_state == MESH_SESSION_TERMINATED || st.session_state == MESH_SESSION_UNAVAILABLE,
+        retry_after_ms,
+        next_alarm_ms: mesh_next_alarm_ms(st, now_s),
+        receipt: receipt.clone(),
+    }
+}
+
+/// Verifies PsychoScript opacity policy, RS256 signature (OpenSSL 3), principal scope/revocation,
+/// audience, and freshness BEFORE opening a SQLite write transaction or consuming a nonce.
+/// Then executes nonce consumption, lazy lease expiry, #11 wake delivery budget (5/120s, 15s
+/// cooldown, null retry hint stop), fencing-epoch validation, readiness proof verification,
+/// and idempotent receipt persistence atomically in one `BEGIN IMMEDIATE ... COMMIT` transaction.
+pub fn mesh_dispatch_raw(coord: MeshCoordinator, raw_json: str, now_s: i64) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+    // 1. Confined PsychoScript 0.21.0 opacity & schema boundary check (fail-closed)
+    // No network caller can supply the local observation. Production has no
+    // observation adapter yet. Only the synthetic tests exercise that path.
+    mesh_dispatch_checked(coord, raw_json, now_s, "", "")?
+}
+
+priv fn mesh_dispatch_checked(coord: MeshCoordinator, raw_json: str, now_s: i64, observed_proof: str, observed_revision: str) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+    require(raw_json.len() <= 4096, "envelope size out of bounds")?
+    let _ = mesh_policy_check_raw(coord.policy, raw_json)?
+    let env = std.json.decode<MeshEnvelope>(raw_json) catch { _ => fail reject("malformed envelope") }
+
+    // 2. Resource audience, principal lookup, revocation, kid, and required scope
+    require(env.version == MESH_SCHEMA_VERSION, "unsupported schema version")?
+    require(env.resource_hash == coord.resource_hash, "audience mismatch")?
+    let reg = mesh_find_principal(coord.principals, env.principal_hash)?
+    require(!reg.revoked, "principal revoked")?
+    require(reg.kid == env.kid, "unknown signing key")?
+    let req_scope = mesh_required_scope(env.kind)?
+    require(mesh_has_scope(reg.scopes, req_scope), "insufficient scope")?
+
+    // 3. Freshness bounds (<= 120s for wake/wake_feedback/reconnect/restart aligned with dev SESSION.md)
+    if (env.kind == "wake" || env.kind == "reconnect") && !env.worker_present && !env.launcher_present {
+        require(mesh_has_scope(reg.scopes, "mesh.lifecycle"), "insufficient scope")?
+    }
+    let max_ttl = if mesh_is_wake_kind(env.kind) { MESH_WAKE_MAX_TTL_S } else { MESH_MAX_TTL_S }
+    require(env.expires_at > env.issued_at && (env.expires_at - env.issued_at) <= max_ttl, "invalid envelope ttl")?
+    require(env.issued_at <= now_s + MESH_MAX_CLOCK_SKEW_S && env.expires_at > now_s, "stale or future envelope")?
+
+    // 4. OpenSSL 3 RS256 cryptographic verification over canonical payload
+    require(env.sig_b64url.len() >= 32, "missing signature")?
+    let sig_bytes = mesh_b64url_decode(env.sig_b64url) catch { _ => fail reject("invalid signature") }
+    let canonical = mesh_canonical_request(env.clone())
+    require(Native.rs256_verify(std.bytes.of_str(reg.public_pem), std.bytes.of_str(canonical), sig_bytes.view_of()) == 1, "signature verification failed")?
+
+    // 5. Single atomic SQLite transaction: consume nonce + lazy lease expire + fenced transition
+    sqlite_exec(coord.db, "BEGIN IMMEDIATE", "[]")?
+    let res = mesh_dispatch_tx(coord, env, now_s, observed_proof, observed_revision) catch {
+        err => {
+            let _ = Native.sqlite_exec(coord.db, std.bytes.of_str("ROLLBACK"), std.bytes.of_str("[]"))
+            fail err
+        }
+    }
+    sqlite_exec(coord.db, "COMMIT", "[]") catch { err => {
+        let _ = Native.sqlite_exec(coord.db, std.bytes.of_str("ROLLBACK"), std.bytes.of_str("[]"))
+        fail err
+    } }
+    res
+}
+
+priv fn mesh_dispatch_tx(coord: MeshCoordinator, env: MeshEnvelope, now_s: i64, observed_proof: str, observed_revision: str) -> MeshStepResult needs { Native } fails { Rejected } {
+    // Prune expired nonces and consume (principal_hash, nonce) atomically
+    let prune_params = "[$now_s]"
+    sqlite_exec(coord.db, "DELETE FROM mesh_nonces WHERE expires_at <= ?", prune_params)?
+    let nonce_params = "["
+    nonce_params.push(std.json.encode(env.principal_hash.clone()))
+    nonce_params.push(",")
+    nonce_params.push(std.json.encode(env.nonce.clone()))
+    nonce_params.push(",")
+    std.text.push_i64(mut nonce_params, env.expires_at)
+    nonce_params.push("]")
+    let inserted = Native.sqlite_exec(
+        coord.db,
+        std.bytes.of_str("INSERT INTO mesh_nonces (principal_hash, nonce, expires_at) VALUES (?, ?, ?)"),
+        std.bytes.of_str(nonce_params),
+    )
+    require(inserted == 0, "replay_nonce")?
+
+    // Rehydrate current durable state from checkpoint + tail (zero in-memory trust)
+    let st = mesh_wake(coord.db)?
+
+    // Lazy lease expiration: clear expired holder while keeping epoch monotonic
+    if st.holder.len() > 0 && st.lease_until > 0 && now_s >= st.lease_until {
+        let exp_ev = MeshEventPayload {
+            kind: "lease_expired",
+            principal_hash: st.holder.clone(),
+            epoch: st.epoch,
+        }
+        let seq = mesh_append_event(coord.db, exp_ev.clone(), false)?
+        st = mesh_reduce(st, seq, exp_ev)
+    }
+
+    // --- Provider-neutral session lifecycle, #11 wake delivery budget & readiness verification ---
+
+    if env.kind == "wake" || env.kind == "wake_feedback" || env.kind == "reconnect" {
+        require(env.expected_epoch == st.epoch, "stale_epoch")?
+        require(env.session_id.len() >= 16 && (st.session_id == env.session_id || (st.session_id.len() == 0 && env.kind == "wake")), "session_mismatch")?
+    }
+    if env.kind == "claim" && st.session_id.len() > 0 {
+        require(env.session_id == st.session_id, "session_mismatch")?
+    }
+    if env.kind == "mark_unavailable" {
+        require(!env.worker_present && !env.launcher_present, "both worker and launcher must be absent for unavailable")?
+        require(env.expected_epoch == st.epoch, "stale_epoch")?
+        let ev = MeshEventPayload {
+            kind: "session_unavailable",
+            principal_hash: env.principal_hash.clone(),
+            provider_class: env.provider_class.clone(),
+            epoch: st.epoch,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "wake" {
+        // Both worker and launcher absent MUST yield unavailable (never ready)!
+        if !env.worker_present && !env.launcher_present {
+            let unavail_ev = MeshEventPayload {
+                kind: "session_unavailable",
+                principal_hash: env.principal_hash.clone(),
+                provider_class: env.provider_class.clone(),
+                epoch: st.epoch,
+            }
+            let seq = mesh_append_event(coord.db, unavail_ev.clone(), false)?
+            st = mesh_reduce(st, seq, unavail_ev)
+            return mesh_result(st, now_s, false, 0, .None)
+        }
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        // PR #11 WakeBudget.reserve semantics (distinct from reconnect):
+        // - Stop immediately if prior null/invalid retry hint halted wake delivery.
+        // - Cap at 5 attempts within 120 seconds; only `verify_readiness` resets attempts.
+        // - Enforce 15s server cooldown (preserved across generations).
+        require(!st.wake_stopped, "wake_budget_stopped")?
+        let window_deadline: i64 = if st.wake_window_deadline == 0 { now_s + MESH_WAKE_WINDOW_S } else { st.wake_window_deadline }
+        require(now_s < window_deadline && st.wake_attempts < MESH_WAKE_MAX_ATTEMPTS, "wake_budget_exhausted")?
+        let cooldown_until = mesh_wake_cooldown_until(st.clone())
+        if cooldown_until > 0 {
+            require(now_s >= cooldown_until, "wake_cooldown_active")?
+        }
+        let next_attempts = st.wake_attempts + 1
+        let next_at = now_s + MESH_WAKE_COOLDOWN_S
+        let ev = MeshEventPayload {
+            kind: "session_woke",
+            principal_hash: env.principal_hash.clone(),
+            wake_id: env.nonce.clone(),
+            session_id: env.session_id.clone(),
+            epoch: st.epoch,
+            wake_at: now_s,
+            wake_attempts: next_attempts,
+            wake_window_deadline: window_deadline,
+            wake_next_at: next_at,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "wake_feedback" {
+        // PR #11 WakeBudget.feedback semantics:
+        // - HTTP 200 {"delivered": true}: does NOT reset wake_attempts or reconnect_attempts.
+        // - Offline (200 delivered=false) or 429 with integer retry_after in 1..=120:
+        //   respects hint + 15s cooldown + bounded jitter (`min(30, 2^attempts)`).
+        // - Null retry hint (`wake_retry_after_s < 0`), out-of-range hint, or other HTTP status:
+        //   stops wake delivery immediately (`wake_attempts = 5`, `wake_stopped = true`).
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        require(!st.wake_stopped && st.feedback_nonce.len() > 0 && env.wake_id == st.feedback_nonce && env.principal_hash == st.feedback_principal, "stale_feedback")?
+        if env.wake_http_status == 200 && env.wake_delivered {
+            let delivered = MeshEventPayload { kind: "wake_delivered", principal_hash: env.principal_hash.clone(), epoch: st.epoch }
+            let seq = mesh_append_event(coord.db, delivered.clone(), false)?
+            st = mesh_reduce(st, seq, delivered)
+            return mesh_result(st, now_s, false, 0, .None)
+        }
+        let retryable_status = (env.wake_http_status == 429) || (env.wake_http_status == 200 && !env.wake_delivered)
+        let valid_hint = env.wake_retry_after_s >= 1 && env.wake_retry_after_s <= MESH_WAKE_RETRY_HINT_MAX_S
+        if !retryable_status || !valid_hint {
+            let stop_ev = MeshEventPayload {
+                kind: "wake_feedback_applied",
+                principal_hash: env.principal_hash.clone(),
+                epoch: st.epoch,
+                wake_attempts: MESH_WAKE_MAX_ATTEMPTS,
+                wake_next_at: st.wake_next_at,
+                wake_stopped: true,
+            }
+            let seq = mesh_append_event(coord.db, stop_ev.clone(), false)?
+            st = mesh_reduce(st, seq, stop_ev)
+            return mesh_result(st, now_s, false, 0, .None)
+        }
+        let seed = st.session_id.clone()
+        seed.push("|")
+        seed.push(env.nonce.clone())
+        let jitter_s = mesh_wake_feedback_jitter_s(st.wake_attempts, seed)?
+        let from_hint = now_s + env.wake_retry_after_s
+        let from_jitter = now_s + MESH_WAKE_COOLDOWN_S + jitter_s
+        let next_at = if st.wake_next_at > from_hint { st.wake_next_at } else { from_hint }
+        if from_jitter > next_at { next_at = from_jitter }
+        let fb_ev = MeshEventPayload {
+            kind: "wake_feedback_applied",
+            principal_hash: env.principal_hash.clone(),
+            epoch: st.epoch,
+            wake_attempts: st.wake_attempts,
+            wake_next_at: next_at,
+            wake_stopped: false,
+        }
+        let seq = mesh_append_event(coord.db, fb_ev.clone(), false)?
+        st = mesh_reduce(st, seq, fb_ev)
+        let wait_ms: i64 = if next_at > now_s { (next_at - now_s) * 1000 } else { 0 }
+        return mesh_result(st, now_s, false, wait_ms, .None)
+    }
+
+    if env.kind == "hibernate" {
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        require(env.expected_epoch == st.epoch && st.epoch > 0, "stale_epoch")?
+        require(st.holder == env.principal_hash, "not_lease_holder")?
+        require(mesh_pending_effects(st.clone()).len() == 0, "cannot_hibernate_with_pending_ops")?
+        let ev = MeshEventPayload {
+            kind: "session_hibernated",
+            principal_hash: env.principal_hash.clone(),
+            epoch: st.epoch,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        let _ = mesh_save_checkpoint(coord.db, st.clone())?
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "disconnect" {
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        require(env.expected_epoch == st.epoch, "stale_epoch")?
+        let next_attempt = if env.reconnect_attempt > st.reconnect_attempts { env.reconnect_attempt } else { st.reconnect_attempts + 1 }
+        let ev = MeshEventPayload {
+            kind: "session_disconnected",
+            principal_hash: env.principal_hash.clone(),
+            epoch: st.epoch,
+            reconnect_attempt: next_attempt,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        let retry_ms: i64 = if st.session_state == MESH_SESSION_TERMINATED {
+            0
+        } else {
+            let seed = st.session_id.clone()
+            seed.push("|")
+            seed.push(env.nonce.clone())
+            mesh_reconnect_backoff_ms(next_attempt, MESH_BACKOFF_BASE_MS, MESH_BACKOFF_MAX_MS, seed)?
+        }
+        return mesh_result(st, now_s, false, retry_ms, .None)
+    }
+
+    if env.kind == "reconnect" {
+        // Distinct from wake delivery: reconnect acquires a fenced epoch after the worker is
+        // reachable (does NOT consume wake_attempts, is NOT blocked by signaling's 15s wake
+        // cooldown, and NEVER resets wake or reconnect budgets until `verify_readiness`!).
+        if !env.worker_present && !env.launcher_present {
+            let unavail_ev = MeshEventPayload {
+                kind: "session_unavailable",
+                principal_hash: env.principal_hash.clone(),
+                provider_class: env.provider_class.clone(),
+                epoch: st.epoch,
+            }
+            let seq = mesh_append_event(coord.db, unavail_ev.clone(), false)?
+            st = mesh_reduce(st, seq, unavail_ev)
+            return mesh_result(st, now_s, false, 0, .None)
+        }
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        require(
+            st.session_state == MESH_SESSION_DISCONNECTED
+                || st.session_state == MESH_SESSION_HIBERNATING
+                || st.session_state == MESH_SESSION_WAKING_UNVERIFIED,
+            "session_not_resumable",
+        )?
+        require(env.lease_ttl_s >= 5 && env.lease_ttl_s <= MESH_MAX_LEASE_TTL_S, "invalid lease ttl")?
+        require(env.expected_epoch == st.epoch, "stale_epoch")?
+        require(st.holder.len() == 0, "lease_held")?
+        if st.ack_checkpoint_seq > 0 {
+            require(env.checkpoint_seq == st.ack_checkpoint_seq && env.checkpoint_digest == st.ack_checkpoint_digest, "checkpoint_mismatch")?
+        }
+        let next_epoch = st.epoch + 1
+        let lease_until = now_s + env.lease_ttl_s
+        let ev = MeshEventPayload {
+            kind: "session_reconnected",
+            principal_hash: env.principal_hash.clone(),
+            session_id: env.session_id.clone(),
+            epoch: next_epoch,
+            lease_until,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        // NOTE: session_state is `waking_unverified` (`ready == false`) until `verify_readiness`!
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "terminate" {
+        require(env.expected_epoch == st.epoch, "stale_epoch")?
+        let ev = MeshEventPayload {
+            kind: "session_terminated",
+            principal_hash: env.principal_hash.clone(),
+            provider_class: env.provider_class.clone(),
+            epoch: st.epoch,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "provider_restart_ack" {
+        require(st.session_state == MESH_SESSION_TERMINATED || st.session_state == MESH_SESSION_UNAVAILABLE, "session_not_terminated")?
+        let cooldown_until = mesh_wake_cooldown_until(st.clone())
+        if cooldown_until > 0 {
+            require(now_s >= cooldown_until, "wake_cooldown_active")?
+        }
+        require(env.expected_epoch == st.epoch, "stale_epoch")?
+        require(env.provider_class.len() > 0, "missing provider_class")?
+        require(is_hex64(env.provider_receipt_digest), "missing provider_receipt_digest")?
+        require(env.session_id.len() >= 16, "missing replacement session_id")?
+        require(env.lease_ttl_s >= 5 && env.lease_ttl_s <= MESH_MAX_LEASE_TTL_S, "invalid lease ttl")?
+        if st.ack_checkpoint_seq > 0 {
+            require(env.checkpoint_seq == st.ack_checkpoint_seq && env.checkpoint_digest == st.ack_checkpoint_digest, "checkpoint_mismatch")?
+        }
+        let next_epoch = st.epoch + 1
+        let lease_until = now_s + env.lease_ttl_s
+        let ev = MeshEventPayload {
+            kind: "provider_restarted",
+            principal_hash: env.principal_hash.clone(),
+            session_id: env.session_id.clone(),
+            provider_class: env.provider_class.clone(),
+            provider_receipt_digest: env.provider_receipt_digest.clone(),
+            epoch: next_epoch,
+            lease_until,
+            wake_at: now_s,
+            wake_next_at: now_s + MESH_WAKE_COOLDOWN_S,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        // Spawn/restart via provider lifecycle API NEVER implies readiness or resets budget:
+        // stays `waking_unverified` until `verify_readiness`!
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "verify_readiness" {
+        // ONLY transition that can mark `live_ready` (`ready == true`): requires active epoch
+        // holder and independent local observation at the acknowledged checkpoint.
+        require(st.session_state == MESH_SESSION_WAKING_UNVERIFIED, "session_not_waking")?
+        require(env.worker_present, "worker_absent")?
+        require(env.expected_epoch == st.epoch && st.epoch > 0, "stale_epoch")?
+        require(st.holder == env.principal_hash, "not_lease_holder")?
+        require(is_hex64(env.read_proof_digest) && is_hex64(env.revision_digest), "missing authenticated read proof")?
+        if st.ack_checkpoint_seq > 0 {
+            require(env.checkpoint_seq == st.ack_checkpoint_seq && env.checkpoint_digest == st.ack_checkpoint_digest, "checkpoint_mismatch")?
+        }
+        require(env.session_id == st.session_id && env.checkpoint_seq == st.ack_checkpoint_seq && env.checkpoint_digest == st.ack_checkpoint_digest, "checkpoint_mismatch")?
+        require(observed_proof == env.read_proof_digest && observed_revision == env.revision_digest, "local_read_required")?
+        let ev = MeshEventPayload {
+            kind: "readiness_verified",
+            principal_hash: env.principal_hash.clone(),
+            epoch: st.epoch,
+            checkpoint_seq: env.checkpoint_seq,
+            checkpoint_digest: env.checkpoint_digest.clone(),
+            read_proof_digest: env.read_proof_digest.clone(),
+            revision_digest: env.revision_digest.clone(),
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "ack_checkpoint" {
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        require(env.expected_epoch == st.epoch && st.epoch > 0, "stale_epoch")?
+        require(st.holder == env.principal_hash, "not_lease_holder")?
+        require(is_hex64(env.checkpoint_digest), "missing checkpoint_digest")?
+        require(env.checkpoint_seq > st.ack_checkpoint_seq && env.checkpoint_seq == st.seq, "invalid checkpoint_seq")?
+        let snapshot = MeshCheckpoint { layout_version: MESH_LAYOUT_VERSION, seq: st.seq, state: st.clone() }
+        require(env.checkpoint_digest == sha256_hex(std.bytes.of_str(std.json.encode(snapshot)))?, "checkpoint_mismatch")?
+        let ev = MeshEventPayload {
+            kind: "checkpoint_acked",
+            principal_hash: env.principal_hash.clone(),
+            epoch: st.epoch,
+            checkpoint_seq: env.checkpoint_seq,
+            checkpoint_digest: env.checkpoint_digest.clone(),
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        let _ = mesh_save_checkpoint(coord.db, st.clone())?
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    // --- Lease claim, mailbox, cancel, settle (NO periodic heartbeat) ---
+
+    if env.kind == "claim" {
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        require(env.lease_ttl_s >= 5 && env.lease_ttl_s <= MESH_MAX_LEASE_TTL_S, "invalid lease ttl")?
+        require(env.expected_epoch == st.epoch, "stale_epoch")?
+        require(st.holder.len() == 0, "lease_held")?
+        let next_epoch = st.epoch + 1
+        let lease_until = now_s + env.lease_ttl_s
+        let ev = MeshEventPayload {
+            kind: "lease_claimed",
+            principal_hash: env.principal_hash.clone(),
+            session_id: env.session_id.clone(),
+            provider_class: env.provider_class.clone(),
+            epoch: next_epoch,
+            lease_until,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "enqueue" {
+        require(env.op_id.len() >= 16, "missing op_id")?
+        require(is_hex64(env.revision_digest) && is_hex64(env.request_digest), "missing opaque digests")?
+        if mesh_find_receipt(st, env.principal_hash, env.op_id) is .Some(rcpt) {
+            require(
+                rcpt.body.request_digest == env.request_digest && rcpt.body.revision_digest == env.revision_digest,
+                "idempotency_conflict",
+            )?
+            return mesh_result(st, now_s, true, 0, .Some(rcpt))
+        }
+        if mesh_find_mailbox(st, env.principal_hash, env.op_id) is .Some(existing) {
+            require(
+                existing.request_digest == env.request_digest && existing.revision_digest == env.revision_digest && existing.deadline_s == env.deadline_s && existing.wake_id == env.wake_id,
+                "idempotency_conflict",
+            )?
+            return mesh_result(st, now_s, true, 0, .None)
+        }
+        require(env.deadline_s == 0 || (env.deadline_s > now_s && env.deadline_s <= now_s + 86400), "invalid deadline")?
+        require(st.mailbox.len() < MESH_MAX_MAILBOX, "mailbox_full")?
+        let ev = MeshEventPayload {
+            kind: "op_enqueued",
+            principal_hash: env.principal_hash.clone(),
+            op_id: env.op_id.clone(),
+            wake_id: env.wake_id.clone(),
+            deadline_s: env.deadline_s,
+            revision_digest: env.revision_digest.clone(),
+            request_digest: env.request_digest.clone(),
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "start" {
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        require(env.expected_epoch == st.epoch && st.epoch > 0, "stale_epoch")?
+        require(st.holder == env.principal_hash, "not_lease_holder")?
+        // Readiness gate: execution MUST NOT start before authenticated read verification!
+        require(mesh_is_ready(st.clone(), now_s), "session_not_ready")?
+        require(env.op_id.len() >= 16, "missing op_id")?
+        let item = mesh_find_mailbox(st, env.principal_hash, env.op_id) ?? fail reject("unknown_op")
+        // An uncertain external effect requires reconciliation, never automatic replay.
+        require(item.state == "queued", "op_not_startable")?
+        require(item.deadline_s == 0 || item.deadline_s > now_s, "op_expired")?
+        let ev = MeshEventPayload {
+            kind: "op_started",
+            principal_hash: env.principal_hash.clone(),
+            op_id: env.op_id.clone(),
+            epoch: st.epoch,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "cancel" {
+        require(env.op_id.len() >= 16, "missing op_id")?
+        require(env.expected_epoch == st.epoch && st.epoch > 0, "stale_epoch")?
+        require(st.holder == env.principal_hash, "not_lease_holder")?
+        let item = mesh_find_mailbox(st, env.principal_hash, env.op_id) ?? fail reject("unknown_op")
+        if item.state == "cancelled" {
+            return mesh_result(st, now_s, true, 0, .None)
+        }
+        require(item.state == "queued" || item.state == "in_flight", "op_already_settled")?
+        let ev = MeshEventPayload {
+            kind: "op_cancelled",
+            principal_hash: env.principal_hash.clone(),
+            op_id: env.op_id.clone(),
+            epoch: st.epoch,
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), false)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .None)
+    }
+
+    if env.kind == "complete" || env.kind == "fail" {
+        require(env.op_id.len() >= 16, "missing op_id")?
+        require(is_hex64(env.revision_digest) && is_hex64(env.request_digest) && is_hex64(env.receipt_digest), "missing opaque digests")?
+        let outcome = if env.kind == "complete" { "ok" } else { "error" }
+
+        if mesh_find_receipt(st, env.principal_hash, env.op_id) is .Some(rcpt) {
+            require(
+                rcpt.body.request_digest == env.request_digest
+                    && rcpt.body.revision_digest == env.revision_digest
+                    && rcpt.body.receipt_digest == env.receipt_digest
+                    && rcpt.body.outcome == outcome,
+                "idempotency_conflict",
+            )?
+            return mesh_result(st, now_s, true, 0, .Some(rcpt))
+        }
+
+        require(st.session_state != MESH_SESSION_TERMINATED, "provider_restart_required")?
+        require(st.session_state != MESH_SESSION_UNAVAILABLE, "session_unavailable")?
+        require(env.expected_epoch == st.epoch && st.epoch > 0, "stale_epoch")?
+        require(st.holder == env.principal_hash, "not_lease_holder")?
+        require(mesh_is_ready(st.clone(), now_s), "session_not_ready")?
+        let item = mesh_find_mailbox(st, env.principal_hash, env.op_id) ?? fail reject("unknown_op")
+        require(item.deadline_s == 0 || item.deadline_s > now_s, "op_expired")?
+        require(item.state == "in_flight" && item.claim_epoch == st.epoch, "op_not_in_flight_for_epoch")?
+        require(item.request_digest == env.request_digest && item.revision_digest == env.revision_digest, "idempotency_conflict")?
+
+        let rcpt_body = MeshReceiptBody {
+            version: MESH_SCHEMA_VERSION,
+            resource_hash: coord.resource_hash.clone(),
+            principal_hash: env.principal_hash.clone(),
+            op_id: env.op_id.clone(),
+            request_digest: env.request_digest.clone(),
+            revision_digest: env.revision_digest.clone(),
+            receipt_digest: env.receipt_digest.clone(),
+            outcome: outcome.clone(),
+            settled_epoch: st.epoch,
+            settled_at: now_s,
+            coord_kid: coord.coord_kid.clone(),
+        }
+        let signed_rcpt = mesh_sign_receipt(rcpt_body, coord.coord_priv_pem)?
+        let ev = MeshEventPayload {
+            kind: "op_settled",
+            principal_hash: env.principal_hash.clone(),
+            op_id: env.op_id.clone(),
+            wake_id: coord.resource_hash.clone(),
+            epoch: st.epoch,
+            revision_digest: env.revision_digest.clone(),
+            request_digest: env.request_digest.clone(),
+            receipt_digest: env.receipt_digest.clone(),
+            outcome,
+            settled_at: now_s,
+            coord_kid: coord.coord_kid.clone(),
+            sig_b64url: signed_rcpt.sig_b64url.clone(),
+        }
+        let seq = mesh_append_event(coord.db, ev.clone(), true)?
+        st = mesh_reduce(st, seq, ev)
+        return mesh_result(st, now_s, false, 0, .Some(signed_rcpt))
+    }
+
+    fail reject("invalid mesh kind")
+}

@@ -1,0 +1,1126 @@
+namespace blood_mcp
+
+priv fn test_rsa_pair(dir: str, name: str) -> (str, str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let priv_path = join_path(dir, name.clone())
+    priv_path.push(".key")
+    let pub_path = join_path(dir, name)
+    pub_path.push(".pub")
+    require(Native.rsa_keygen(std.bytes.of_str(priv_path), std.bytes.of_str(pub_path)) == 0, "rsa keygen failed")?
+    let priv_raw = read_private(priv_path, 8192)?
+    let pub_raw = read_private(pub_path, 8192)?
+    (bytes_to_str(priv_raw)?, bytes_to_str(pub_raw)?)
+}
+
+priv fn test_hex64(tag: str) -> str needs { Native } fails { Rejected } {
+    sha256_hex(std.bytes.of_str(tag))?
+}
+
+priv fn test_mesh_fixture() -> (str, MeshCoordinator, str, str, str, str) needs { std.sys.Fs, std.sys.Env, Native } fails { Rejected } {
+    let rnd = std.bytes.Bytes.zeroed(8)
+    let rnd_slice = rnd.slice_mut(0, 8)
+    require(Native.rand_bytes(mut rnd_slice) == 0, "rand failed")?
+    let suffix = "blood-mesh-test-"
+    suffix.push(hex_of(rnd_slice))
+    let dir = join_path(std.sys.temp_dir(), suffix)
+    let made = Native.mkdir_0700(std.bytes.of_str(dir))
+    require(made == 0, "temp dir failed")?
+    let _ = Native.chmod(std.bytes.of_str(dir), 0o700)
+    let (coord_priv, coord_pub) = test_rsa_pair(dir.clone(), "coord")?
+    let (p1_priv, p1_pub) = test_rsa_pair(dir.clone(), "p1")?
+    let (p2_priv, p2_pub) = test_rsa_pair(dir.clone(), "p2")?
+    let resource = "https://synthetic.mesh.example.invalid/mcp"
+    let p1_hash = mesh_principal_hash(resource.clone(), "sub-a", "client-a", "ClientA", "peer-a")?
+    let p2_hash = mesh_principal_hash(resource.clone(), "sub-b", "client-b", "ClientB", "peer-b")?
+    let principals: Vec<MeshPrincipalReg> = [
+        MeshPrincipalReg {
+            principal_hash: p1_hash.clone(),
+            kid: "k-p1",
+            public_pem: p1_pub,
+            scopes: ["mesh.coordinate", "mesh.execute", "mesh.cancel", "mesh.lifecycle"],
+            revoked: false,
+        },
+        MeshPrincipalReg {
+            principal_hash: p2_hash.clone(),
+            kid: "k-p2",
+            public_pem: p2_pub,
+            scopes: ["mesh.coordinate", "mesh.execute"],
+            revoked: false,
+        },
+    ]
+    let home = std.sys.Env.var_non_empty("BLOOD_MCP_HOME") ?? "."
+    let policy = mesh_policy_load(home)
+    let db_path = join_path(dir.clone(), "mesh.sqlite")
+    let coord = mesh_open(db_path, resource, "k-coord", coord_priv, coord_pub, principals, policy)?
+    (dir, coord, p1_hash, p1_priv, p2_hash, p2_priv)
+}
+
+priv fn signed_raw(env: MeshEnvelope, priv_pem: str) -> str needs { Native } fails { Rejected } {
+    let signed = mesh_sign_request(env, priv_pem)?
+    std.json.encode(signed)
+}
+
+priv fn dispatch_err(coord: MeshCoordinator, raw: str, now_s: i64) -> str needs { Native, std.sys.Clock } {
+    let _ = mesh_dispatch_raw(coord, raw, now_s) catch {
+        err => return err.message
+    }
+    "OK"
+}
+
+priv fn verify_ready_step(
+    coord: MeshCoordinator,
+    p_hash: str,
+    p_priv: str,
+    kid: str,
+    nonce: str,
+    now_s: i64,
+    epoch: u64,
+    cp_seq: u64,
+    cp_dig: str,
+    rev_dig: str,
+    proof_tag: str,
+) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+    let st = mesh_wake(coord.db)?
+    let proof = test_hex64(proof_tag)?
+    let raw = signed_raw(MeshEnvelope {
+        kind: "verify_readiness",
+        session_id: st.session_id.clone(),
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p_hash.clone(),
+        nonce: nonce.clone(),
+        issued_at: now_s,
+        expires_at: now_s + 60,
+        expected_epoch: epoch,
+        checkpoint_seq: cp_seq,
+        checkpoint_digest: cp_dig.clone(),
+        read_proof_digest: proof.clone(),
+        revision_digest: rev_dig.clone(),
+        worker_present: true,
+        launcher_present: true,
+        kid: kid.clone(),
+    }, p_priv)?
+    // A correctly signed holder request with arbitrary hex digests must fail.
+    require(dispatch_err(coord, raw.clone(), now_s) == "local_read_required", "untrusted readiness accepted")?
+    mesh_dispatch_checked(coord, raw, now_s, proof, rev_dig)?
+}
+
+test "mesh crash between execution and receipt recovers cleanly with checkpoint and tail replay" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (dir, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_000_100
+    let rev = test_hex64("rev-synthetic-1") catch { e => fail e }
+    let req_dig = test_hex64("req-synthetic-1") catch { e => fail e }
+    let rcpt_dig = test_hex64("iroh-blob-receipt-1") catch { e => fail e }
+    let op_id = "0123456789abcdef0123456789abcdef"
+
+    // 1. Claim epoch 1 -> starts in waking_unverified (spawn/claim NEVER marks ready!)
+    let claim_raw = signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "aaaaaaaaaaaaaaaa",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 60,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    let r1 = mesh_dispatch_raw(coord, claim_raw, now) catch { e => fail e }
+    assert r1.ok && r1.epoch == 1 && !r1.ready && r1.session_state == MESH_SESSION_WAKING_UNVERIFIED
+
+    // 2. Verify readiness via simulated local observation -> transitions to live_ready
+    let r_ready = verify_ready_step(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", "aaaaaaaabbbbbbbb", now, 1, 0, "", rev.clone(), "auth-read-1") catch { e => fail e }
+    assert r_ready.ok && r_ready.ready && r_ready.session_state == MESH_SESSION_LIVE_READY
+
+    // 3. Enqueue op and save checkpoint
+    let enq_raw = signed_raw(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        wake_id: "1111222233334444",
+        nonce: "bbbbbbbbbbbbbbbb",
+        issued_at: now,
+        expires_at: now + 120,
+        deadline_s: now + 90,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    let r2 = mesh_dispatch_raw(coord, enq_raw, now) catch { e => fail e }
+    assert r2.ok && !r2.idempotent_replay
+    let mid_state = mesh_wake(coord.db) catch { e => fail e }
+    let _ = mesh_save_checkpoint(coord.db, mid_state) catch { e => fail e }
+
+    // 4. Start op (in_flight at epoch 1), then SIMULATE CRASH AFTER IROH EXECUTION BEFORE RECEIPT COMMIT
+    let start_raw = signed_raw(MeshEnvelope {
+        kind: "start",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "cccccccccccccccc",
+        issued_at: now + 1,
+        expires_at: now + 121,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    let r3 = mesh_dispatch_raw(coord, start_raw, now + 1) catch { e => fail e }
+    assert r3.ok && r3.seq == 4
+
+    // Cold wake from checkpoint (seq=3) + tail replay (seq=4): surfaces unsettled in_flight effect
+    let recovered = mesh_wake(coord.db) catch { e => fail e }
+    assert recovered.seq == 4 && recovered.epoch == 1
+    let pending = mesh_pending_effects(recovered.clone())
+    assert pending.len() == 1
+    assert pending[0].op_id == op_id && pending[0].state == "in_flight" && pending[0].claim_epoch == 1
+
+    // 5. Recovered holder commits signed receipt at epoch 1 with fresh nonce
+    let done_raw = signed_raw(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "dddddddddddddddd",
+        issued_at: now + 5,
+        expires_at: now + 125,
+        expected_epoch: 1,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        receipt_digest: rcpt_dig.clone(),
+        outcome: "ok",
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    let r4 = mesh_dispatch_raw(coord, done_raw, now + 5) catch { e => fail e }
+    assert r4.ok && !r4.idempotent_replay && r4.epoch == 1
+    let rcpt = r4.receipt ?? fail reject("missing signed receipt")
+    assert rcpt.body.settled_epoch == 1 && rcpt.body.receipt_digest == rcpt_dig
+    assert (mesh_verify_receipt(rcpt.clone(), coord.coord_pub_pem.clone()) catch { _ => false })
+
+    // Tampered receipt MUST fail signature verification
+    let bad_rcpt = rcpt.clone()
+    bad_rcpt.body.settled_epoch = 99
+    assert !(mesh_verify_receipt(bad_rcpt, coord.coord_pub_pem.clone()) catch { _ => false })
+
+    let after = mesh_wake(coord.db) catch { e => fail e }
+    assert mesh_pending_effects(after).len() == 0
+    mesh_close(coord)
+    let _ = dir
+  }
+}
+
+test "mesh rejects exact nonce replay, returns idempotent receipt on retry, and blocks conflicting reuse" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_000_200
+    let rev = test_hex64("rev-2") catch { e => fail e }
+    let req_dig = test_hex64("req-2") catch { e => fail e }
+    let other_req = test_hex64("req-2-conflict") catch { e => fail e }
+    let rcpt_dig = test_hex64("rcpt-2") catch { e => fail e }
+    let op_id = "fedcba9876543210fedcba9876543210"
+
+    let claim_raw = signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "1111111111111111",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 60,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    let _ = mesh_dispatch_raw(coord, claim_raw.clone(), now) catch { e => fail e }
+    assert dispatch_err(coord, claim_raw, now + 1) == "replay_nonce"
+
+    let _ = verify_ready_step(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", "1111111122222222", now, 1, 0, "", rev.clone(), "auth-read-2") catch { e => fail e }
+
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "2222222222222222",
+        issued_at: now,
+        expires_at: now + 120,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "start",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "3333333333333333",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let settled = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "4444444444444444",
+        issued_at: now + 1,
+        expires_at: now + 121,
+        expected_epoch: 1,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        receipt_digest: rcpt_dig.clone(),
+        outcome: "ok",
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 1) catch { e => fail e }
+    let orig_seq = settled.seq
+
+    // Duplicate identical complete with FRESH nonce returns saved receipt without advancing seq
+    let dup = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "5555555555555555",
+        issued_at: now + 2,
+        expires_at: now + 122,
+        expected_epoch: 1,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        receipt_digest: rcpt_dig.clone(),
+        outcome: "ok",
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 2) catch { e => fail e }
+    assert dup.ok && dup.idempotent_replay && dup.seq == orig_seq
+
+    // Conflicting reuse of same (principal, op_id) MUST fail
+    let conflict_raw = signed_raw(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "6666666666666666",
+        issued_at: now + 3,
+        expires_at: now + 123,
+        revision_digest: rev.clone(),
+        request_digest: other_req,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, conflict_raw, now + 3) == "idempotency_conflict"
+    mesh_close(coord)
+  }
+}
+
+test "mesh enforces fencing epoch across lease expiry and rejects stale holder completion" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (_, coord, p1_hash, p1_priv, p2_hash, p2_priv) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_000_300
+    let rev = test_hex64("rev-3") catch { e => fail e }
+    let req_dig = test_hex64("req-3") catch { e => fail e }
+    let rcpt_dig = test_hex64("rcpt-3") catch { e => fail e }
+    let op_id = "aaaa1111bbbb2222aaaa1111bbbb2222"
+
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "a100000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 30,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let _ = verify_ready_step(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", "a100000000000000", now, 1, 0, "", rev.clone(), "auth-read-3") catch { e => fail e }
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "a100000000000002",
+        issued_at: now,
+        expires_at: now + 120,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "start",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "a100000000000003",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+
+    let snapshot = mesh_wake(coord.db) catch { e => fail e }
+    assert mesh_reconcile_inflight(snapshot.clone(), 1, [op_id.clone()], now + 29).len() == 0
+    assert mesh_reconcile_inflight(snapshot, 1, [op_id.clone()], now + 30).len() == 1
+
+    // While P1's lease is active, P2 cannot steal it
+    let steal_early = signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        nonce: "b200000000000001",
+        issued_at: now + 10,
+        expires_at: now + 130,
+        expected_epoch: 1,
+        lease_ttl_s: 30,
+        kid: "k-p2",
+    }, p2_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, steal_early, now + 10) == "lease_held"
+
+    // After lease expires (now + 35), P2 lazily expires P1 and acquires epoch 2
+    let p2_claim = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        nonce: "b200000000000002",
+        issued_at: now + 35,
+        expires_at: now + 155,
+        expected_epoch: 1,
+        lease_ttl_s: 60,
+        kid: "k-p2",
+    }, p2_priv.clone()) catch { e => fail e }, now + 35) catch { e => fail e }
+    assert p2_claim.ok && p2_claim.epoch == 2 && p2_claim.holder == p2_hash
+
+    // Evicted P1's late complete and late ack_checkpoint at stale epoch 1 MUST be rejected
+    let stale_done = signed_raw(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "a100000000000005",
+        issued_at: now + 37,
+        expires_at: now + 157,
+        expected_epoch: 1,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        receipt_digest: rcpt_dig,
+        outcome: "ok",
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, stale_done, now + 37) == "stale_epoch"
+
+    let cur = mesh_wake(coord.db) catch { e => fail e }
+    let cancel_list = mesh_reconcile_inflight(cur, 1, [op_id.clone()], now + 37)
+    assert cancel_list.len() == 1 && cancel_list[0] == op_id
+    mesh_close(coord)
+  }
+}
+
+test "mesh enforces RS256 authorization, scope, revocation, no heartbeat, and PsychoScript metadata opacity" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (_, coord, p1_hash, p1_priv, p2_hash, p2_priv) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_000_400
+
+    // 1. Tampered RS256 signature rejected BEFORE nonce burn
+    let valid_env = mesh_sign_request(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "9999000099990001",
+        issued_at: now,
+        expires_at: now + 60,
+        expected_epoch: 0,
+        lease_ttl_s: 30,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    let forged = valid_env.clone()
+    forged.lease_ttl_s = 31
+    assert dispatch_err(coord, std.json.encode(forged), now) == "signature verification failed"
+    let ok_claim = mesh_dispatch_raw(coord, std.json.encode(valid_env), now) catch { e => fail e }
+    assert ok_claim.ok && ok_claim.epoch == 1
+
+    // 2. Periodic heartbeat MUST be rejected fail-closed by PsychoScript policy
+    let hb_env = signed_raw(MeshEnvelope {
+        kind: "heartbeat",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "9999000099990009",
+        issued_at: now,
+        expires_at: now + 60,
+        expected_epoch: 1,
+        lease_ttl_s: 30,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, hb_env, now) == "invalid kind"
+
+    // 3. Wake TTL > 120s rejected fail-closed (aligned with PR #10 SESSION.md)
+    let long_wake = signed_raw(MeshEnvelope {
+        kind: "wake",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "9999000099990010",
+        issued_at: now,
+        expires_at: now + 180,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, long_wake, now) == "envelope ttl out of bounds"
+
+    // 4. Scope denial, audience mismatch, expiry, revocation
+    let unauth_cancel = signed_raw(MeshEnvelope {
+        kind: "cancel",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        op_id: "0123456789abcdef",
+        nonce: "9999000099990002",
+        issued_at: now,
+        expires_at: now + 60,
+        expected_epoch: 1,
+        kid: "k-p2",
+    }, p2_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, unauth_cancel, now) == "insufficient scope"
+
+    let bad_aud = signed_raw(MeshEnvelope {
+        kind: "wake",
+        resource_hash: test_hex64("wrong-project") catch { e => fail e },
+        principal_hash: p1_hash.clone(),
+        nonce: "9999000099990003",
+        issued_at: now,
+        expires_at: now + 60,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, bad_aud, now) == "audience mismatch"
+
+    let expired = signed_raw(MeshEnvelope {
+        kind: "wake",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "9999000099990004",
+        issued_at: now - 100,
+        expires_at: now - 10,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, expired, now) == "stale or future envelope"
+
+    let revoked_coord = coord
+    revoked_coord.principals[1].revoked = true
+    let rev_wake = signed_raw(MeshEnvelope {
+        kind: "wake",
+        resource_hash: revoked_coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        nonce: "9999000099990005",
+        issued_at: now,
+        expires_at: now + 60,
+        kid: "k-p2",
+    }, p2_priv.clone()) catch { e => fail e }
+    assert dispatch_err(revoked_coord, rev_wake, now) == "principal revoked"
+
+    // 5. PsychoScript 0.21.0 opacity policy rejects paths, URLs, bearer tokens, and unknown keys
+    let leak_bearer = "{\"version\":1,\"kind\":\"wake\",\"resource_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"principal_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"session_id\":\"\",\"op_id\":\"\",\"wake_id\":\"\",\"nonce\":\"0123456789abcdef\",\"issued_at\":1,\"expires_at\":60,\"expected_epoch\":0,\"lease_ttl_s\":0,\"deadline_s\":0,\"checkpoint_seq\":0,\"checkpoint_digest\":\"\",\"read_proof_digest\":\"\",\"provider_class\":\"\",\"provider_receipt_digest\":\"\",\"reconnect_attempt\":0,\"worker_present\":true,\"launcher_present\":true,\"revision_digest\":\"\",\"request_digest\":\"\",\"receipt_digest\":\"\",\"outcome\":\"\",\"kid\":\"Bearer xyz\",\"sig_b64url\":\"\"}"
+    assert dispatch_err(revoked_coord, leak_bearer, now) == "non-opaque or sensitive content rejected"
+    mesh_close(revoked_coord)
+  }
+}
+
+test "mesh cancellation, checkpoint layout fallback, and native alarm calculation" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_000_500
+    let rev = test_hex64("rev-5") catch { e => fail e }
+    let req_dig = test_hex64("req-5") catch { e => fail e }
+    let op_id = "cccc3333dddd4444cccc3333dddd4444"
+
+    assert mesh_next_alarm_ms(mesh_state_empty(), now) == 0
+
+    let r_claim = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "c100000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 60,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    assert r_claim.next_alarm_ms == (now + 60) * 1000
+    let _ = verify_ready_step(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", "c100000000000000", now, 1, 0, "", rev.clone(), "auth-read-5") catch { e => fail e }
+
+    let r_enq = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "c100000000000002",
+        issued_at: now,
+        expires_at: now + 120,
+        deadline_s: now + 40,
+        revision_digest: rev,
+        request_digest: req_dig,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    assert r_enq.next_alarm_ms == (now + 40) * 1000
+
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "start",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "c100000000000003",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+
+    let r_cancel = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "cancel",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "c100000000000004",
+        issued_at: now + 2,
+        expires_at: now + 122,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 2) catch { e => fail e }
+    assert r_cancel.ok && r_cancel.next_alarm_ms == (now + 60) * 1000
+
+    let st_cancelled = mesh_wake(coord.db) catch { e => fail e }
+    assert st_cancelled.cancel_gen == 1
+    let abort_ids = mesh_reconcile_inflight(st_cancelled.clone(), 1, [op_id.clone()], now + 2)
+    assert abort_ids.len() == 1 && abort_ids[0] == op_id
+
+    // Incompatible checkpoint layout_version -> full replay fallback
+    sqlite_exec(coord.db, "INSERT OR REPLACE INTO mesh_checkpoints (id, layout_version, seq, payload) VALUES (1, 999, 99, '{}')", "[]") catch { e => fail e }
+    let full_replayed = mesh_wake(coord.db) catch { e => fail e }
+    assert full_replayed.seq == st_cancelled.seq && full_replayed.epoch == 1 && full_replayed.cancel_gen == 1
+
+    // After lease expires lazily on wake, next_alarm_ms returns 0
+    let r_idle = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 1,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: "1234567890abcdef",
+        nonce: "c100000000000005",
+        issued_at: now + 65,
+        expires_at: now + 185,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 65) catch { e => fail e }
+    assert r_idle.ok && r_idle.holder == "" && r_idle.next_alarm_ms == 0
+    mesh_close(coord)
+  }
+}
+
+test "mesh never treats spawn or wake receipt as readiness, enforces 15s cooldown, and requires separate local observation at ack_checkpoint" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_000_600
+    let sess = "11112222333344445555666677778888"
+    let rev = test_hex64("rev-ready") catch { e => fail e }
+    let req_dig = test_hex64("req-ready") catch { e => fail e }
+    let op_id = "abababababababababababababababab"
+
+    // 1. Claim epoch 1 (simulates spawn / control socket present) -> NOT ready!
+    let r_claim = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        provider_class: "local_supervisor",
+        nonce: "d100000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 60,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    assert r_claim.ok && !r_claim.ready && r_claim.session_state == MESH_SESSION_WAKING_UNVERIFIED
+
+    // Enqueue op; attempting `start` before authenticated read verification MUST fail (`session_not_ready`)!
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "d100000000000002",
+        issued_at: now,
+        expires_at: now + 120,
+        revision_digest: rev.clone(),
+        request_digest: req_dig,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let premature_start = signed_raw(MeshEnvelope {
+        kind: "start",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "d100000000000003",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, premature_start, now) == "session_not_ready"
+
+    // Cancel op so we can acknowledge checkpoint and hibernate cleanly
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "cancel",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: "d100000000000004",
+        issued_at: now + 1,
+        expires_at: now + 121,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 1) catch { e => fail e }
+
+    let st1 = mesh_wake(coord.db) catch { e => fail e }
+    let cp_digest = mesh_save_checkpoint(coord.db, st1.clone()) catch { e => fail e }
+    let r_ack = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "ack_checkpoint",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000005",
+        issued_at: now + 2,
+        expires_at: now + 122,
+        expected_epoch: 1,
+        checkpoint_seq: st1.seq,
+        checkpoint_digest: cp_digest.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 2) catch { e => fail e }
+    assert r_ack.ok && r_ack.ack_checkpoint_seq == st1.seq
+
+    // Hibernate -> zero keepalive (`next_alarm_ms == 0`)
+    let r_hib = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "hibernate",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000006",
+        issued_at: now + 3,
+        expires_at: now + 123,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 3) catch { e => fail e }
+    assert r_hib.ok && r_hib.session_state == MESH_SESSION_HIBERNATING && r_hib.next_alarm_ms == 0 && !r_hib.ready
+
+    // Signed wake delivery at now+10 -> enters waking_unverified (STILL NOT READY!), consumes wake_attempts=1
+    let r_wake = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 1,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        wake_id: "9988776655443322",
+        nonce: "d100000000000007",
+        issued_at: now + 10,
+        expires_at: now + 130,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 10) catch { e => fail e }
+    assert r_wake.ok && r_wake.session_state == MESH_SESSION_WAKING_UNVERIFIED && !r_wake.ready
+    assert r_wake.last_wake_at == now + 10 && r_wake.wake_attempts == 1 && r_wake.wake_window_deadline == now + 130
+
+    // `delivered: true` wake feedback MUST NOT reset wake_attempts or mark ready!
+    let wrong_session = signed_raw(MeshEnvelope {
+        kind: "wake_feedback",
+        expected_epoch: 1,
+        wake_id: "d100000000000007",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: "aaaaaaaaaaaaaaaa",
+        nonce: "d10000000000007a",
+        issued_at: now + 10,
+        expires_at: now + 130,
+        wake_http_status: 200,
+        wake_delivered: true,
+        wake_retry_after_s: -1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, wrong_session, now + 10) == "session_mismatch"
+    let r_deliv = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "wake_feedback",
+        expected_epoch: 1,
+        wake_id: "d100000000000007",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d10000000000007a",
+        issued_at: now + 10,
+        expires_at: now + 130,
+        wake_http_status: 200,
+        wake_delivered: true,
+        wake_retry_after_s: -1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 10) catch { e => fail e }
+    assert r_deliv.ok && !r_deliv.ready && r_deliv.wake_attempts == 1 && !r_deliv.wake_stopped
+
+    // 15s server wake cooldown blocks repeat `wake` at now+20 (< now+25)
+    let wake_too_soon = signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 1,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000008",
+        issued_at: now + 20,
+        expires_at: now + 140,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, wake_too_soon, now + 20) == "wake_cooldown_active"
+
+    // Reconnect is DISTINCT from wake delivery: worker restarts quickly at now+11 (inside wake cooldown)
+    // and reconnect succeeds into `waking_unverified` (`running`), STILL NOT READY and STILL wake_attempts == 1!
+    let r_reconn = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "reconnect",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000009",
+        issued_at: now + 11,
+        expires_at: now + 131,
+        expected_epoch: 1,
+        lease_ttl_s: 60,
+        checkpoint_seq: st1.seq,
+        checkpoint_digest: cp_digest.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 11) catch { e => fail e }
+    assert r_reconn.ok && r_reconn.epoch == 2 && !r_reconn.ready && r_reconn.session_state == MESH_SESSION_WAKING_UNVERIFIED
+    assert r_reconn.wake_attempts == 1
+
+    // verify_readiness with wrong checkpoint_digest MUST fail (`checkpoint_mismatch`)
+    let bad_ready = signed_raw(MeshEnvelope {
+        kind: "verify_readiness",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "d100000000000010",
+        issued_at: now + 12,
+        expires_at: now + 132,
+        expected_epoch: 2,
+        checkpoint_seq: st1.seq,
+        checkpoint_digest: test_hex64("wrong-cp-digest") catch { e => fail e },
+        read_proof_digest: test_hex64("auth-read-ok") catch { e => fail e },
+        revision_digest: rev.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, bad_ready, now + 12) == "checkpoint_mismatch"
+
+    // ONLY verify_readiness after simulated observation at exact checkpoint marks live_ready AND resets wake_attempts=0,
+    // while PRESERVING host 15s wake cooldown across generations (`wake_next_at == now + 25`)!
+    let r_verified = verify_ready_step(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", "d100000000000011", now + 12, 2, st1.seq, cp_digest.clone(), rev.clone(), "auth-read-verified") catch { e => fail e }
+    assert r_verified.ok && r_verified.ready && r_verified.ready_epoch == 2 && r_verified.session_state == MESH_SESSION_LIVE_READY
+    assert r_verified.wake_attempts == 0 && r_verified.wake_window_deadline == 0 && !r_verified.wake_stopped
+    assert r_verified.wake_next_at == now + 25
+
+    // Host cooldown preserved across generations: wake at now+20 still rejected (`wake_cooldown_active`)!
+    let cross_gen_wake = signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 2,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000012",
+        issued_at: now + 20,
+        expires_at: now + 140,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, cross_gen_wake, now + 20) == "wake_cooldown_active"
+
+    // Hibernate, then test #11 WakeBudget: 429 retry_after hint + 5-attempt/120s cap + null retry hint stop!
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "hibernate",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000013",
+        issued_at: now + 26,
+        expires_at: now + 146,
+        expected_epoch: 2,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 26) catch { e => fail e }
+
+    // Attempt 1 at now+30 + 429 retry_after=20 -> respects retry_after >= 20s and does NOT reset attempts
+    let w1 = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 2,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000014",
+        issued_at: now + 30,
+        expires_at: now + 150,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 30) catch { e => fail e }
+    assert w1.wake_attempts == 1 && w1.wake_window_deadline == now + 150
+    let fb_429 = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "wake_feedback",
+        expected_epoch: 2,
+        wake_id: "d100000000000014",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000015",
+        issued_at: now + 30,
+        expires_at: now + 150,
+        wake_http_status: 429,
+        wake_delivered: false,
+        wake_retry_after_s: 20,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 30) catch { e => fail e }
+    assert fb_429.ok && fb_429.wake_attempts == 1 && !fb_429.wake_stopped && fb_429.wake_next_at >= now + 50 && fb_429.retry_after_ms >= 20_000
+
+    // Before retry_after window (now+49) -> wake_cooldown_active
+    let w_before_hint = signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 2,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000016",
+        issued_at: now + 49,
+        expires_at: now + 169,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, w_before_hint, now + 49) == "wake_cooldown_active"
+
+    // Attempt 2 at fb_429.wake_next_at -> then offline null retry hint (`wake_retry_after_s = -1`) STOPS wake delivery!
+    let t2 = fb_429.wake_next_at
+    let w2 = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 2,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000017",
+        issued_at: t2,
+        expires_at: t2 + 120,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, t2) catch { e => fail e }
+    assert w2.wake_attempts == 2 && !w2.wake_stopped
+    let fb_null = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "wake_feedback",
+        expected_epoch: 2,
+        wake_id: "d100000000000017",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000018",
+        issued_at: t2,
+        expires_at: t2 + 120,
+        wake_http_status: 200,
+        wake_delivered: false,
+        wake_retry_after_s: -1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, t2) catch { e => fail e }
+    assert fb_null.ok && fb_null.wake_stopped && fb_null.wake_attempts == MESH_WAKE_MAX_ATTEMPTS && fb_null.retry_after_ms == 0
+
+    let duplicate_feedback = signed_raw(MeshEnvelope {
+        kind: "wake_feedback",
+        expected_epoch: 2,
+        wake_id: "d100000000000017",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d1000000000000ff",
+        issued_at: t2,
+        expires_at: t2 + 120,
+        wake_http_status: 200,
+        wake_delivered: false,
+        wake_retry_after_s: -1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, duplicate_feedback, t2) == "stale_feedback"
+
+    // Further wake attempts fail closed immediately (`wake_budget_stopped`)
+    let w_after_stop = signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 2,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: sess.clone(),
+        nonce: "d100000000000019",
+        issued_at: t2 + 20,
+        expires_at: t2 + 140,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, w_after_stop, t2 + 20) == "wake_budget_stopped"
+
+    // 5-attempt / 120s window exhaustion check on a fresh coordinator fixture
+    let (_, coord2, p1h2, p1k2, _, _) = test_mesh_fixture() catch { e => fail e }
+    let t0: i64 = 1_700_002_000
+    for i in 0..5 {
+        let ti = t0 + (i.to_i64() * 15)
+        let nn = "e20000000000000"
+        std.text.push_u64(mut nn, i)
+        let wi = mesh_dispatch_raw(coord2, signed_raw(MeshEnvelope {
+            kind: "wake",
+            resource_hash: coord2.resource_hash.clone(),
+            principal_hash: p1h2.clone(),
+            session_id: sess.clone(),
+            nonce: nn,
+            issued_at: ti,
+            expires_at: ti + 120,
+            kid: "k-p1",
+        }, p1k2.clone()) catch { e => fail e }, ti) catch { e => fail e }
+        assert wi.wake_attempts == (i + 1) && !wi.ready
+    }
+    // 6th wake at t0+75 (inside 120s window) MUST fail closed (`wake_budget_exhausted`)!
+    let w6 = signed_raw(MeshEnvelope {
+        kind: "wake",
+        resource_hash: coord2.resource_hash.clone(),
+        principal_hash: p1h2.clone(),
+        session_id: sess.clone(),
+        nonce: "e200000000000009",
+        issued_at: t0 + 75,
+        expires_at: t0 + 195,
+        kid: "k-p1",
+    }, p1k2.clone()) catch { e => fail e }
+    assert dispatch_err(coord2, w6, t0 + 75) == "wake_budget_exhausted"
+    mesh_close(coord2)
+    mesh_close(coord)
+  }
+}
+
+test "mesh both worker and launcher absent yields unavailable; terminated rejects ping and requires authorized provider_restart_ack plus readiness read" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (_, coord, p1_hash, p1_priv, p2_hash, p2_priv) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_000_800
+    let old_sess = "00001111222233334444555566667777"
+    let new_sess = "88889999aaaabbbbccccddddeeeeffff"
+    let rev = test_hex64("rev-term") catch { e => fail e }
+    let prov_rcpt = test_hex64("authorized-provider-api-restart-receipt") catch { e => fail e }
+
+    // 1. Bounded exponential backoff + jitter sanity (aligned with PR #10 5-attempt cap)
+    let b0 = mesh_reconnect_backoff_ms(0, 1_000, 60_000, "s1") catch { e => fail e }
+    let b2 = mesh_reconnect_backoff_ms(2, 1_000, 60_000, "s1") catch { e => fail e }
+    let b20 = mesh_reconnect_backoff_ms(20, 1_000, 60_000, "s1") catch { e => fail e }
+    assert b0 >= 1_000 && b0 <= 1_250 && b2 >= 4_000 && b2 <= 5_000 && b20 == 60_000
+
+    // 2. Claim epoch 1 + ack checkpoint
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        provider_class: "cloud_vm",
+        nonce: "f100000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 60,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let st1 = mesh_wake(coord.db) catch { e => fail e }
+    let cp_dig = mesh_save_checkpoint(coord.db, st1.clone()) catch { e => fail e }
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "ack_checkpoint",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "f100000000000002",
+        issued_at: now + 1,
+        expires_at: now + 121,
+        expected_epoch: 1,
+        checkpoint_seq: st1.seq,
+        checkpoint_digest: cp_dig.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 1) catch { e => fail e }
+
+    // 3. Both worker AND launcher absent -> MUST yield `unavailable` (`ready == false`, `next_alarm_ms == 0`)
+    let r_unavail = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 1,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        provider_class: "cloud_vm",
+        worker_present: false,
+        launcher_present: false,
+        nonce: "f100000000000003",
+        issued_at: now + 2,
+        expires_at: now + 122,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 2) catch { e => fail e }
+    assert r_unavail.ok && r_unavail.session_state == MESH_SESSION_UNAVAILABLE
+    assert !r_unavail.ready && r_unavail.requires_provider_restart && r_unavail.next_alarm_ms == 0
+
+    // Subsequent network wake ping against unavailable MUST fail closed (`session_unavailable`)
+    let ping_unavail = signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 1,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        nonce: "f100000000000004",
+        issued_at: now + 5,
+        expires_at: now + 125,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, ping_unavail, now + 5) == "session_unavailable"
+
+    // 4. Unauthorized principal (P2 without mesh.lifecycle) CANNOT call provider_restart_ack
+    let unauth_restart = signed_raw(MeshEnvelope {
+        kind: "provider_restart_ack",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        session_id: new_sess.clone(),
+        provider_class: "cloud_vm",
+        provider_receipt_digest: prov_rcpt.clone(),
+        nonce: "f200000000000001",
+        issued_at: now + 6,
+        expires_at: now + 126,
+        expected_epoch: 1,
+        lease_ttl_s: 60,
+        checkpoint_seq: st1.seq,
+        checkpoint_digest: cp_dig.clone(),
+        kid: "k-p2",
+    }, p2_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, unauth_restart, now + 6) == "insufficient scope"
+
+    // 5. Authorized provider_restart_ack moves unavailable -> waking_unverified (STILL NOT READY until read proof!)
+    let r_restarted = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "provider_restart_ack",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: new_sess.clone(),
+        provider_class: "cloud_vm",
+        provider_receipt_digest: prov_rcpt,
+        nonce: "f100000000000007",
+        issued_at: now + 10,
+        expires_at: now + 130,
+        expected_epoch: 1,
+        lease_ttl_s: 60,
+        checkpoint_seq: st1.seq,
+        checkpoint_digest: cp_dig.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 10) catch { e => fail e }
+    assert r_restarted.ok && r_restarted.epoch == 2 && r_restarted.session_state == MESH_SESSION_WAKING_UNVERIFIED && !r_restarted.ready
+
+    // 6. Authenticated read proof at exact acknowledged checkpoint promotes epoch 2 to live_ready
+    let r_live = verify_ready_step(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", "f100000000000008", now + 11, 2, st1.seq, cp_dig.clone(), rev, "post-restart-auth-read") catch { e => fail e }
+    assert r_live.ok && r_live.ready && r_live.session_state == MESH_SESSION_LIVE_READY && r_live.ready_epoch == 2
+
+    // 7. Terminate VM -> network wake/reconnect ping rejected (`provider_restart_required`)
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "terminate",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: new_sess.clone(),
+        provider_class: "cloud_vm",
+        nonce: "f100000000000009",
+        issued_at: now + 12,
+        expires_at: now + 132,
+        expected_epoch: 2,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 12) catch { e => fail e }
+    let ping_term = signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 2,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: new_sess,
+        nonce: "f100000000000010",
+        issued_at: now + 30,
+        expires_at: now + 150,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, ping_term, now + 30) == "provider_restart_required"
+    mesh_close(coord)
+  }
+}
