@@ -80,7 +80,7 @@ def terminate_worker(proc):
     return pid
 
 
-def gate(state):
+def gate(state, observer=None):
     configure()
     server = run(BIN, "keygen", "service.key")
     peer = run(BIN, "keygen", "client")
@@ -102,10 +102,13 @@ def gate(state):
           peer=peer, server=server, mode="local", checkpoint=7, epoch=0, operation="",
           digest="", attempts=0, connected=False))
     launcher = Path(__file__).with_name("local_recovery.py").resolve()
-    with sp.Popen([sys.executable, "-B", launcher, "--allow-synthetic-local-restart", state],
+    extra = observer.setup(server, peer, checkpoint) if observer else []
+    with sp.Popen([sys.executable, "-B", launcher, "--allow-synthetic-local-restart", state, *extra],
                   stdin=sp.PIPE, stdout=sp.PIPE) as p:
         try:
             arm(server, checkpoint, 1)
+            if observer:
+                observer.prepare(1)
             assert call(p, "wake extra") == "denied"
             assert call(p, "wake") == "ready"
             original = worker(p)
@@ -117,6 +120,8 @@ def gate(state):
             assert terminate_worker(p) == original
             assert not route.exists()
             arm(server, checkpoint, 2)
+            if observer:
+                observer.prepare(2)
             cooldown = call(p, "wake").split()
             assert cooldown[0] == "cooldown" and 1 <= int(cooldown[1]) <= 15
             assert not select.select([p.stdout], [], [], 15.1)[0] and not children(p.pid)
@@ -135,6 +140,8 @@ def gate(state):
             Path("revoked.txt").write_text(hashlib.sha256(b"test-blob").hexdigest())
             time.sleep(15.1)
             assert call(p, "wake") == "unavailable" and not children(p.pid)
+            if observer:
+                observer.finish()
             print("PASS 5 wake events: 2 ready, 1 cooldown, 1 mismatch, 1 revoked bearer")
         finally:
             p.stdin.close()

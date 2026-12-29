@@ -96,7 +96,8 @@ def read_checkpoint(state, server, address, wake=False):
 
 
 class Launcher:
-    def __init__(self, state):
+    def __init__(self, state, observer=None):
+        self.observer = observer
         self.state = state
         self.worker = None
         self.route = state / "local-worker-address.json"
@@ -151,6 +152,23 @@ class Launcher:
                 return "checkpoint-mismatch"
             if not self.alive() or time.time() >= intent["expires"]:
                 return "unavailable"
+            if self.observer is not None:
+                from observation import attest
+                # Bind the observation to the exact intent accepted by the Rust adapter.
+                accepted = json.loads(private(state / "journal/session.json"))
+                fields = ("session", "principal", "operation", "action", "epoch",
+                          "checkpoint", "nonce", "expires")
+                canonical = json.dumps({k: intent[k] for k in fields}, separators=(",", ":"))
+                digest = hashlib.sha256(b"blood-mcp-wake-v1\0" + canonical.encode()).hexdigest()
+                if (not accepted["connected"] or accepted["digest"] != digest
+                        or accepted["epoch"] != intent["epoch"]
+                        or accepted["operation"] != intent["operation"]
+                        or any(accepted[k] != journal[k] for k in
+                               ("session", "signer", "server", "peer", "mode", "checkpoint"))):
+                    return "denied"
+                attest(self.observer, accepted, intent, observed, private)
+                if not self.alive() or time.time() >= intent["expires"]:
+                    return "unavailable"
             # Owner-only routing hint. Never publish the address on the control pipe.
             tmp = self.route.with_suffix(".tmp")
             with tmp.open("xb") as f:
@@ -190,7 +208,7 @@ class Launcher:
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] != "--allow-synthetic-local-restart":
+    if len(sys.argv) not in (3, 5) or sys.argv[1] != "--allow-synthetic-local-restart":
         raise SystemExit("requires --allow-synthetic-local-restart STATE")
     os.umask(0o077)
     state = Path(sys.argv[2])
@@ -203,7 +221,15 @@ def main():
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, shutdown)
-    launcher = Launcher(state)
+    observer = None
+    if len(sys.argv) == 5:
+        observer = Path(sys.argv[4])
+        if (sys.argv[3] != "--synthetic-observer" or observer.resolve() != observer
+                or not observer.is_absolute() or not observer.is_dir()
+                or state == observer or state in observer.parents or observer in state.parents
+                or observer.stat().st_uid != os.geteuid() or observer.stat().st_mode & 0o077):
+            raise SystemExit("separate private observer directory required")
+    launcher = Launcher(state, observer)
     try:
         while msg := sys.stdin.buffer.readline(64):
             if not msg.endswith(b"\n"):

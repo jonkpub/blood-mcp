@@ -58,6 +58,11 @@ jobs:
         run: python3 -B iroh-adapter/test_session.py
       - name: Recover stopped synthetic Blood worker
         run: python3 -B iroh-adapter/test_recovery.py
+      - name: Verify separate launcher observation and native wake parity
+        run: |
+          python3 -B iroh-adapter/test_observation.py
+          npm ci --prefix mesh-do/test --ignore-scripts --no-fund --no-audit
+          python3 -B iroh-adapter/test_wake_parity.py
       - name: Shared STDIO, HTTP, and Iroh end-to-end
         run: |
           export BLOOD_MCP_BLOOD="$(command -v blood)"
