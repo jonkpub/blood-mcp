@@ -1,6 +1,6 @@
 namespace blood_mcp
 
-pub const BLOOD_PIN: str = "0.0.25"
+pub const BLOOD_PIN: str = "0.0.26"
 pub const PSYCHOSCRIPT_PIN: str = "0.21.0"
 pub const COMPILER_TIMEOUT_NS: u64 = 12_000_000_000
 pub const COMPILER_OUTPUT_CAP: u64 = 32_768
@@ -151,7 +151,7 @@ pub fn blood_guide(topic: str) -> str needs { std.sys.Process, std.sys.Clock, st
 pub fn pinned_blood_version() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Rejected } {
     let out = run_blood_global(["--version", "--json"], 3_000_000_000)?
     let parsed = std.json.decode<BloodVersionJson>(out.stdout) catch { _ => fail reject_code("tool_failure", "blood version unavailable") }
-    require(parsed.version == BLOOD_PIN, "blood version mismatch")?
+    require(!out.timed_out && out.code == 0 && parsed.ok && parsed.version == BLOOD_PIN, "blood version mismatch")?
     parsed.version
 }
 
@@ -163,7 +163,20 @@ pub struct CmdOut {
     pub kind: str
 }
 
-priv fn run_blood(cwd: str, args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Rejected } {
+priv fn run_blood(cwd: str, args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    // A snapshot without VCS metadata can inherit an enclosing checkout.
+    // Only the owner may select the parent of a disposable compiler database.
+    if std.sys.Env.var_non_empty("BLOOD_MCP_CHECK_CACHE") is .Some(root) {
+        require(root.starts_with("/") && Native.private_dir(std.bytes.of_str(root)) == 0, "compiler cache must be private")?
+        let db = join_path(root, new_session_id("blood-check")?)
+        require(Native.mkdir_0700(std.bytes.of_str(db)) == 0, "compiler cache unavailable")?
+        let out = run_with_db(cwd, args, timeout_ns, false, db.clone()) catch { err => {
+            clear_tree(db, 1)?
+            fail err
+        } }
+        clear_tree(db, 1)?
+        return out
+    }
     run_blood_in(cwd, args, timeout_ns, false)?
 }
 
@@ -172,6 +185,12 @@ priv fn run_blood_global(args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.
 }
 
 pub fn run_blood_in(cwd: str, args: Vec<str>, timeout_ns: u64, isolated: bool) -> CmdOut needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Rejected } {
+    let db = cwd.clone()
+    if cwd.len() > 0 { db.push("-db") }
+    run_with_db(cwd, args, timeout_ns, isolated, db)?
+}
+
+priv fn run_with_db(cwd: str, args: Vec<str>, timeout_ns: u64, isolated: bool, db: str) -> CmdOut needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Rejected } {
     let bin = blood_bin()?
     let cmd = if isolated {
         let u = std.sys.command("/usr/bin/unshare")
@@ -194,7 +213,7 @@ pub fn run_blood_in(cwd: str, args: Vec<str>, timeout_ns: u64, isolated: bool) -
         std.sys.arg(mut cmd, a)
     }
     if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd.clone()) }
-    cmd.env = .Some(compiler_env(cwd))
+    cmd.env = .Some(compiler_env(db))
     std.sys.timeout(mut cmd, timeout_ns)
     let out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => fail reject_code("tool_failure", "compiler unavailable")
@@ -233,26 +252,24 @@ priv fn blood_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Rejected } 
     }
     if std.sys.Fs.exists("/usr/local/bin/blood") catch { _ => false } { return "/usr/local/bin/blood" }
     if std.sys.Fs.exists("/home/ubuntu/.blood/bin/blood") catch { _ => false } { return "/home/ubuntu/.blood/bin/blood" }
-    fail reject_code("tool_failure", "blood 0.0.25 is not installed")
+    fail reject_code("tool_failure", "blood 0.0.26 is not installed")
 }
 
-priv fn compiler_env(cwd: str) -> Vec<str> {
+priv fn compiler_env(cache: str) -> Vec<str> {
     let env = Vec.new<str>()
     env.push("PATH=/usr/bin:/bin:/usr/local/bin")
-    if cwd.len() > 0 {
+    if cache.len() > 0 {
         let home = "HOME="
-        home.push(cwd)
-        home.push("-db")
+        home.push(cache)
         env.push(home)
     } else {
         env.push("HOME=/tmp")
     }
     env.push("LC_ALL=C")
     env.push("BLOOD_NO_VERDICT_CACHE=1")
-    if cwd.len() > 0 {
+    if cache.len() > 0 {
         let db = "BLOOD_DB="
-        db.push(cwd)
-        db.push("-db")
+        db.push(cache)
         env.push(db)
     }
     env

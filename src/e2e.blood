@@ -103,6 +103,11 @@ priv fn child_env(home: str, unix: str) -> Vec<str> needs { std.sys.Env } {
         row.push(b)
         env.push(row)
     }
+    if std.sys.Env.var_non_empty("BLOOD_MCP_CHECK_CACHE") is .Some(cache) {
+        let row = "BLOOD_MCP_CHECK_CACHE="
+        row.push(cache)
+        env.push(row)
+    }
     if unix.len() > 0 {
         let u = "BLOOD_MCP_UNIX="
         u.push(unix)
