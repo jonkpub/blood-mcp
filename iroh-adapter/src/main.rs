@@ -1,3 +1,4 @@
+mod session;
 mod blobs;
 mod transport;
 use anyhow::{anyhow, bail, Result};
@@ -337,15 +338,21 @@ async fn connect_peer(ep: &Endpoint, addr: EndpointAddr, alpn: &[u8]) -> Result<
     Ok(conn)
 }
 
-async fn stdio(args: &[String]) -> Result<()> {
-    if args.len() != 5 { bail!("stdio KEY SERVER_ADDR_JSON SERVER_PUBLIC_ID TOKEN_FILE local|relay") }
+async fn stdio(args: &[String], signed: bool) -> Result<()> {
+    if signed && args.len()!=7 { bail!("wake-stdio KEY SERVER_ADDR_JSON SERVER_PUBLIC_ID TOKEN_FILE local|relay STATE SIGNED_INTENT") }
+    if !signed && args.len() != 5 { bail!("stdio KEY SERVER_ADDR_JSON SERVER_PUBLIC_ID TOKEN_FILE local|relay") }
     let addr: EndpointAddr = serde_json::from_slice(&private_read(&args[1])?)?;
     let expected: EndpointId = args[2].parse()?;
     if addr.id != expected { bail!("server public ID mismatch") }
     let local = match args[4].as_str() { "local" => true, "relay" => false, _ => bail!("invalid mode") };
-    let ep = endpoint(key(&args[0])?, false, local, false).await?;
+    let client = key(&args[0])?;
+    let wake = if signed { Some(session::authorize(args, client.public(), expected)?) } else { None };
+    let ep = endpoint(client, false, local, false).await?;
     if !local { timeout(DEADLINE, ep.online()).await?; }
-    let mut conn = connect_peer(&ep, addr.clone(), ALPN).await?;
+    let mut conn = match wake {
+        Some(intent) => session::reconnect(intent, args, &ep, addr.clone()).await?,
+        None => connect_peer(&ep, addr.clone(), ALPN).await?,
+    };
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let mut protocol = "2025-06-18".to_string();
@@ -478,11 +485,12 @@ async fn main() -> Result<()> {
         Some("blob-stage") if a.len() == 2 => blobs::stage(&a[1]).await,
         Some("blob-fetch") => blobs::fetch(&a[1..]).await,
         Some("serve") => server(&a[1..]).await,
-        Some("stdio") => stdio(&a[1..]).await,
+        Some("stdio") => stdio(&a[1..], false).await,
+        Some("wake-stdio") => stdio(&a[1..], true).await,
         Some("pair") if a.len() == 4 => mint_pair(&a[1], &a[2], &a[3]),
         Some("enroll") => enroll(&a[1..]).await,
         Some("broker") if a.len() == 2 => broker(&a[1]).await,
-        _ => bail!("use blob-stage | blob-fetch | keygen | serve | stdio | pair | enroll | broker"),
+        _ => bail!("use blob-stage | blob-fetch | keygen | serve | stdio | wake-stdio | pair | enroll | broker"),
     }
 }
 

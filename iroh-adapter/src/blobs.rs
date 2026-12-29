@@ -72,7 +72,7 @@ fn ranges(i: usize) -> ChunkRanges {
 }
 
 // Only owner-controlled absolute roots. Reject aliases including symlink ancestors.
-fn directory(p: &Path) -> Result<fs::File> {
+pub(super) fn directory(p: &Path) -> Result<fs::File> {
     ensure!(p.is_absolute() && p.canonicalize()?.as_os_str() == p.as_os_str());
     let f = fs::OpenOptions::new()
         .read(true)
@@ -106,7 +106,7 @@ fn read(p: &Path) -> Result<Vec<u8>> {
     ensure!(buf.len() <= MAX_WIRE);
     Ok(buf)
 }
-fn save(p: &Path, data: &[u8]) -> Result<()> {
+pub(super) fn save(p: &Path, data: &[u8]) -> Result<()> {
     let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
     let mut f = fs::OpenOptions::new()
         .write(true)
