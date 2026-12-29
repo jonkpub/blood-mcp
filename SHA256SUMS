@@ -4,8 +4,8 @@ a5f5a7c1a17a35f2d594440b13c23d84fb9cb74a3852055cb2f807e9f5bfa646  ./CRYPTO.md
 d78aa008c65b16fdf680a88b3a73f720dad3f43c90c3ed0781eeda900a5a4503  ./DEPLOY.md
 e7dbff31e7adb57cea07ff4c7c7f7156c2d12b49ec4d58aaaa0e9560ae0232e8  ./IROH.md
 06f379288a95e657f23dc6efa2f2480cb637653c524f74dc71a2e41e5f67e2bd  ./OPENCODE.md
-562264ecff0bcebea820d6ab1fa46f0e6e5aeb22f307a7014c8ed6740d27e14e  ./README.md
-907c26fc91d8043cffdda7da32019ffeea34756713565aa92c6f9e3772130f8c  ./RELEASE.md
+9daa5e4d9d38600dbd23312e144258d03401d6167bfc87cb5f3a6cdb92b30b78  ./README.md
+351581dc058c2127833d3fdb6e9921f1e783f8ccb5dd8e3f6fbd2ef3270f75fd  ./RELEASE.md
 d9a259ae2116209842be6fff97c58e7bceab2ea00033b449837d06dba460a6e9  ./fixtures/compiler/AGENTS.md
 f594b111362d796cca670fa7db9414150030ec22935dd556812a10b0bb9e95c8  ./fixtures/compiler/package.blood
 c11bbd9a4202535686b96884d38b924e112c568c9f5fed0e42e2d6a0b48f645b  ./fixtures/compiler/src/AGENTS.md
@@ -15,7 +15,7 @@ e6216970b49286de1ccfa17aa2a315d36d04bf9dbcd82b16c9e197256bc3941c  ./fixtures/com
 7cca514a9a5c7e1abfced171c259ce59029d3d18fdef938dae560bc97ae89516  ./iroh-adapter/.gitignore
 afa382bbfa0124d9068055a7fdefc5cc9001956b500d3e6d1f2f97cf6e348511  ./iroh-adapter/Cargo.lock
 d44fea29418de331a3eb9d51596e4eaf223bd9f7b3b2b8ca9e81865369d4d36b  ./iroh-adapter/Cargo.toml
-ece5487aafd857ff447b5310bbf439f90ed001bc940b7f1029f731bb539aff92  ./iroh-adapter/README.md
+1a0cfc2e953d2414808829f12d8b45367a878363ed96e75e5183db022da5889e  ./iroh-adapter/README.md
 8b164cc9f1838c9be33db8ccbcae7bd736c736e880cb835775e080cc5f80196c  ./iroh-adapter/src/main.rs
 f2b2ee561849ae9c0d58f0792c908256260000fae5b62fed8c5cb3ca5e000935  ./native/host.c
 12a8953b88f3b5263fc3e3eb60e2c4b7b9f17bf3537dbb3458a541c3b66bb800  ./package.blood
