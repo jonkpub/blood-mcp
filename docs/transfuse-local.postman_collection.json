@@ -1,0 +1,102 @@
+{
+  "info": {
+    "name": "Blood MCP - disposable HTTP boundary",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Loopback only, no tokens. Run only against a fresh synthetic state."
+  },
+  "auth": {
+    "type": "noauth"
+  },
+  "item": [
+    {
+      "name": "Protected resource metadata - expect 200",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Host",
+            "value": "project.example.invalid",
+            "type": "text"
+          },
+          {
+            "key": "Accept",
+            "value": "application/json",
+            "type": "text"
+          }
+        ],
+        "url": "http://127.0.0.1:18731/.well-known/oauth-protected-resource/mcp"
+      }
+    },
+    {
+      "name": "Initialize without bearer - expect 401",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Host",
+            "value": "project.example.invalid",
+            "type": "text"
+          },
+          {
+            "key": "Accept",
+            "value": "application/json",
+            "type": "text"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json",
+            "type": "text"
+          }
+        ],
+        "url": "http://127.0.0.1:18731/mcp",
+        "body": {
+          "mode": "raw",
+          "raw": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"transfuse-fixture\",\"version\":\"1\"}}}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "Wrong host - expect 421",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Host",
+            "value": "wrong.example.invalid",
+            "type": "text"
+          }
+        ],
+        "url": "http://127.0.0.1:18731/.well-known/oauth-protected-resource/mcp"
+      }
+    },
+    {
+      "name": "Wrong origin - expect 403",
+      "request": {
+        "method": "GET",
+        "header": [
+          {
+            "key": "Host",
+            "value": "project.example.invalid",
+            "type": "text"
+          },
+          {
+            "key": "Accept",
+            "value": "application/json",
+            "type": "text"
+          },
+          {
+            "key": "Origin",
+            "value": "https://wrong.example.invalid",
+            "type": "text"
+          }
+        ],
+        "url": "http://127.0.0.1:18731/.well-known/oauth-protected-resource/mcp"
+      }
+    }
+  ]
+}

@@ -34,6 +34,8 @@ jobs:
           blood lint || true
           TMPDIR="$(mktemp -d "$RUNNER_TEMP/mesh.XXXXXXXX")" BLOOD_MCP_HOME="$PWD" BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching
           blood build blood_mcp.main -o ./blood-mcp
+      - name: Replay the sanitized Transfuse HTTP collection
+        run: python3 docs/verify-transfuse.py
       - name: Check the read-only launcher
         run: |
           launcher="$PWD/start.sh"
