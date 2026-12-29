@@ -1,9 +1,9 @@
 # Mesh coordination review prototype
 
-This is isolated synthetic staging code. Neither the MCP dispatcher nor
-`start.sh iroh` calls it. The working local worker recovery path is documented
-in [RECOVERY.md](iroh-adapter/RECOVERY.md). No new listener, provider API,
-heartbeat, wake sender, command execution or project access is provided here.
+This is synthetic staging code. The optional local launcher gate in
+[OBSERVATION.md](OBSERVATION.md) runs after the authenticated Iroh checkpoint
+read. The MCP dispatcher has no mesh method. No provider API, heartbeat,
+public endpoint or remote command execution is included.
 
 ## Native coordinator
 
@@ -18,16 +18,11 @@ from earlier prototypes. The mailbox retains at most 64 operations including
 settled ones. Event history, native SQL result size and storage retention still
 need operational limits and compaction before sustained use.
 
-A signed holder request with arbitrary proof and revision digests cannot make
-the session ready. Raw readiness requests fail closed. Only the tests supply
-an independent input to the private transition function, using synthetic
-observations. That input models a trusted host attestation. It does not prove
-an Iroh read. Before connecting this to the launcher, the host must itself
-read and verify the expected fixture at the acknowledged checkpoint over
-authenticated Iroh, bind the observation to the pinned peer, resource,
-session, epoch, checkpoint and revision, and recheck lease and revocation
-at commit. Never accept both inputs from the requester. The RS256 envelope
-has no verifier for the launcher's Ed25519 intents.
+A signed holder request alone cannot make the session ready. Raw requests
+fail closed. The optional launcher gate checks an independently pinned RS256
+countersignature. Its local fixture limits use of the reducer to a small
+lifecycle subset. The coordinator delegates verification of the Ed25519
+intent and Iroh read to the launcher and transport.
 
 Pending effects are recovery metadata. Reconcile the live lease, owner,
 epoch, cancellation and deadline before execution. A persisted signed receipt
@@ -55,8 +50,8 @@ budgeting and feedback. It requires a named resource, fixed session, epoch
 and explicit registry. It fails closed after its budget expires, with no
 remote reset. Its RPC returns retry hints in seconds, with null meaning stop.
 It always reports ready=false. Public fetch returns 404 and preview URLs,
-workers.dev and observability are disabled. No shared database, cross-runtime
-signature compatibility, WebSocket hibernation, alarm delivery, Artery
+workers.dev and observability are disabled. The local parity fixture checks a subset of signed wake and feedback messages.
+No shared database, WebSocket hibernation, alarm delivery, Artery
 integration or managed compute restart has been validated.
 
 ## Local checks

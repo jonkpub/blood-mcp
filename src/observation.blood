@@ -1,0 +1,104 @@
+namespace blood_mcp
+
+// Local one-step staging interface. Only the owner supplies this private directory.
+// The HTTP and MCP dispatchers have no route to it.
+@derive(std.Json)
+struct ObserverPin {
+    resource: str
+    server: str
+    peer: str
+    owner: str
+    session: str
+    checkpoint: u64
+    revision_digest: str
+    content_digest: str
+    holder_pem: str
+    observer_pem: str
+}
+
+priv fn gate_text(dir: str, name: str) -> str needs { Native, std.sys.Fs } fails { Rejected } {
+    bytes_to_str(read_private(join_path(dir, name), 8192)?)?
+}
+
+// One immutable trust domain per fresh database. The sequence and digest imported
+// here describe the owner's Iroh journal checkpoint, not the SQLite tail cursor.
+priv fn mesh_gate_bind(db: i64, binding: str, env: MeshEnvelope) needs { Native } fails { Rejected } {
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS observation_pin (id INTEGER PRIMARY KEY CHECK(id=1), pin TEXT NOT NULL, operation TEXT NOT NULL, challenge TEXT NOT NULL)", "[]")?
+    let data = sqlite_query(db, "SELECT COUNT(*) AS n FROM mesh_events", "[]")?
+    let rows = std.json.decode<Vec<MeshCountRow>>(data) catch { _ => fail reject("event count") }
+    require(rows.len() == 1 && rows[0].n < 126, "event capacity")?
+    let params = "[\"$binding\"]"
+    if rows[0].n == 0 {
+        require(env.kind == "claim" && env.expected_epoch == 0, "initial claim required")?
+        sqlite_exec(db, "INSERT INTO observation_pin VALUES (1, ?, '', '')", params)?
+        let _ = mesh_append_event(db, MeshEventPayload {
+            kind: "checkpoint_acked", checkpoint_seq: env.checkpoint_seq,
+            checkpoint_digest: env.checkpoint_digest.clone(),
+        }, false)?
+    }
+    let bound = sqlite_query(db, "SELECT COUNT(*) AS n FROM observation_pin WHERE pin=?", params)?
+    require(bound == "[{\"n\":1}]", "wrong enrollment")?
+    if env.kind == "claim" || env.kind == "reconnect" || env.kind == "verify_readiness" {
+        require(env.op_id.len() == 32 && env.wake_id.len() == 32, "missing operation")?
+        let op = env.op_id.clone()
+        let challenge = env.wake_id.clone()
+        let ids = "[\"$op\",\"$challenge\"]"
+        if env.kind == "verify_readiness" {
+            require(env.nonce == challenge, "wrong nonce")?
+            let pending = sqlite_query(db, "SELECT COUNT(*) AS n FROM observation_pin WHERE operation=? AND challenge=?", ids)?
+            require(pending == "[{\"n\":1}]", "wrong challenge")?
+            sqlite_exec(db, "UPDATE observation_pin SET operation='', challenge=''", "[]")?
+        } else {
+            sqlite_exec(db, "UPDATE observation_pin SET operation=?, challenge=?", ids)?
+        }
+    }
+}
+
+pub fn synthetic_mesh_step(dir: str, home: str) -> MeshStepResult needs { Native, std.sys.Clock, std.sys.Fs } fails { Rejected } {
+    require(dir.starts_with("/") && Native.private_dir(std.bytes.of_str(dir)) == 0, "private staging only")?
+    require(gate_text(dir, "enabled")? == "synthetic-local", "revoked")?
+    let config = gate_text(dir, "pin.json")?
+    let pin = std.json.decode<ObserverPin>(config) catch { _ => fail reject("invalid pin") }
+    require(pin.resource == "https://project.example.invalid/mcp" && is_hex64(pin.server) && is_hex64(pin.peer) && is_hex64(pin.owner), "invalid resource")?
+    require(pin.session.len() == 32 && pin.checkpoint > 0 && is_hex64(pin.revision_digest) && is_hex64(pin.content_digest), "invalid checkpoint")?
+    require(Native.distinct_rsa(std.bytes.of_str(pin.holder_pem), std.bytes.of_str(pin.observer_pem)) == 1, "separate observer required")?
+    let raw = gate_text(dir, "request.json")?
+    let env = std.json.decode<MeshEnvelope>(raw) catch { _ => fail reject("invalid envelope") }
+    let now = wall_seconds()
+    require(env.session_id == pin.session && env.issued_at > 0 && env.issued_at <= now && env.expires_at <= env.issued_at + 30, "invalid window")?
+    let proof = ""
+    let revision = ""
+    if env.kind == "claim" || env.kind == "reconnect" || env.kind == "verify_readiness" {
+        let checkpoint = pin.revision_digest.clone()
+        checkpoint.push(pin.content_digest.clone())
+        require(env.checkpoint_seq == pin.checkpoint && env.checkpoint_digest == sha256_hex(std.bytes.of_str(checkpoint))?, "wrong checkpoint")?
+        if env.kind == "verify_readiness" {
+            require(env.read_proof_digest == pin.content_digest && env.revision_digest == pin.revision_digest, "wrong read")?
+            let sig = mesh_b64url_decode(gate_text(dir, "observation.sig")?)?
+            let message = "blood-mesh-observed-v1|"
+            message.push(pin.server.clone())
+            message.push("|")
+            message.push(pin.owner.clone())
+            message.push("|")
+            message.push(mesh_canonical_request(env.clone()))
+            require(Native.rs256_verify(std.bytes.of_str(pin.observer_pem), std.bytes.of_str(message), sig.view_of()) == 1, "invalid observer")?
+            proof = env.read_proof_digest.clone()
+            revision = env.revision_digest.clone()
+        }
+    } else {
+        require(env.kind == "hibernate" || env.kind == "wake" || env.kind == "wake_feedback", "unsupported action")?
+    }
+    let principal = mesh_principal_hash(pin.resource.clone(), "user-b", "client-b", "ClientB", pin.peer.clone())?
+    let reg = MeshPrincipalReg {
+        principal_hash: principal, kid: "holder", public_pem: pin.holder_pem.clone(),
+        scopes: ["mesh.coordinate", "mesh.lifecycle"], revoked: false,
+    }
+    // This adapter cannot settle effects or sign receipts. No signing keys enter Blood.
+    let coord = mesh_open(join_path(dir, "gate.sqlite"), pin.resource, "disabled", "", pin.observer_pem, [reg], mesh_policy_load(home))?
+    coord.binding = sha256_hex(std.bytes.of_str(config))?
+    let result = mesh_dispatch_checked(coord, raw, now, proof, revision) catch {
+        err => { mesh_close(coord); fail err }
+    }
+    mesh_close(coord)
+    result
+}

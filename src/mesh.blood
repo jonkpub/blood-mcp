@@ -1,7 +1,7 @@
 namespace blood_mcp
 
 // Isolated native metadata prototype. See MESH_DESIGN.md for trust boundaries.
-// Wire requests alone cannot authorize readiness. Only synthetic tests currently
+// Wire requests alone cannot authorize readiness. The local synthetic adapter and tests
 // supply a separate observation to the private transition function.
 // No transport binding, provider API, project access or effect execution here.
 
@@ -244,6 +244,7 @@ pub struct MeshCoordinator {
     pub coord_priv_pem: str
     pub coord_pub_pem: str
     pub principals: Vec<MeshPrincipalReg>
+    pub binding: str = ""
     pub policy: MeshPolicy
 }
 
@@ -934,8 +935,7 @@ priv fn mesh_result(
 /// and idempotent receipt persistence atomically in one `BEGIN IMMEDIATE ... COMMIT` transaction.
 pub fn mesh_dispatch_raw(coord: MeshCoordinator, raw_json: str, now_s: i64) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
     // 1. Confined PsychoScript 0.21.0 opacity & schema boundary check (fail-closed)
-    // No network caller can supply the local observation. Production has no
-    // observation adapter yet. Only the synthetic tests exercise that path.
+    // No wire observation capability.
     mesh_dispatch_checked(coord, raw_json, now_s, "", "")?
 }
 
@@ -969,10 +969,18 @@ priv fn mesh_dispatch_checked(coord: MeshCoordinator, raw_json: str, now_s: i64,
 
     // 5. Single atomic SQLite transaction: consume nonce + lazy lease expire + fenced transition
     sqlite_exec(coord.db, "BEGIN IMMEDIATE", "[]")?
-    let res = mesh_dispatch_tx(coord, env, now_s, observed_proof, observed_revision) catch {
+    let locked_at = if coord.binding.len() > 0 { wall_seconds() } else { now_s }
+    let res = mesh_dispatch_tx(coord, env, locked_at, observed_proof, observed_revision) catch {
         err => {
             let _ = Native.sqlite_exec(coord.db, std.bytes.of_str("ROLLBACK"), std.bytes.of_str("[]"))
             fail err
+        }
+    }
+    if coord.binding.len() > 0 {
+        let at = wall_seconds()
+        if at < env.issued_at || at >= env.expires_at || (res.ready && at >= res.lease_until) {
+            let _ = Native.sqlite_exec(coord.db, std.bytes.of_str("ROLLBACK"), std.bytes.of_str("[]"))
+            fail reject("expired before commit")
         }
     }
     sqlite_exec(coord.db, "COMMIT", "[]") catch { err => {
@@ -982,10 +990,19 @@ priv fn mesh_dispatch_checked(coord: MeshCoordinator, raw_json: str, now_s: i64,
     res
 }
 
-priv fn mesh_dispatch_tx(coord: MeshCoordinator, env: MeshEnvelope, now_s: i64, observed_proof: str, observed_revision: str) -> MeshStepResult needs { Native } fails { Rejected } {
+priv fn mesh_dispatch_tx(coord: MeshCoordinator, env: MeshEnvelope, now_s: i64, observed_proof: str, observed_revision: str) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+    if coord.binding.len() > 0 {
+        mesh_gate_bind(coord.db, coord.binding, env.clone())?
+        require(wall_seconds() < env.expires_at, "expired in queue")?
+    }
     // Prune expired nonces and consume (principal_hash, nonce) atomically
     let prune_params = "[$now_s]"
     sqlite_exec(coord.db, "DELETE FROM mesh_nonces WHERE expires_at <= ?", prune_params)?
+    if coord.binding.len() > 0 {
+        let counts = sqlite_query(coord.db, "SELECT COUNT(*) AS n FROM mesh_nonces", "[]")?
+        let rows = std.json.decode<Vec<MeshCountRow>>(counts) catch { _ => fail reject("nonce count") }
+        require(rows.len() == 1 && rows[0].n < 256, "nonce capacity")?
+    }
     let nonce_params = "["
     nonce_params.push(std.json.encode(env.principal_hash.clone()))
     nonce_params.push(",")
@@ -1281,6 +1298,8 @@ priv fn mesh_dispatch_tx(coord: MeshCoordinator, env: MeshEnvelope, now_s: i64, 
         require(observed_proof == env.read_proof_digest && observed_revision == env.revision_digest, "local_read_required")?
         let ev = MeshEventPayload {
             kind: "readiness_verified",
+            op_id: env.op_id.clone(),
+            wake_id: env.nonce.clone(),
             principal_hash: env.principal_hash.clone(),
             epoch: st.epoch,
             checkpoint_seq: env.checkpoint_seq,
