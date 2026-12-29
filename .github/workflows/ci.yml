@@ -9,6 +9,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Verify source manifests
+        run: |
+          sha256sum --quiet -c SHA256SUMS
+          (cd iroh-adapter && sha256sum --quiet -c SHA256SUMS)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Check isolated wake object with local SQLite
+        run: node --test mesh-do/test/*.mjs
       - name: Install Blood 0.0.26
         run: |
           curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh
@@ -23,7 +32,7 @@ jobs:
           blood pkg fetch
           blood check
           blood lint || true
-          blood test --all-reaching
+          TMPDIR="$(mktemp -d "$RUNNER_TEMP/mesh.XXXXXXXX")" BLOOD_MCP_HOME="$PWD" BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching
           blood build blood_mcp.main -o ./blood-mcp
       - name: Check the read-only launcher
         run: |
