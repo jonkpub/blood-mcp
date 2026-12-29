@@ -43,6 +43,8 @@ jobs:
           cd iroh-adapter
           cargo test --locked
           cargo build --locked
+      - name: Scoped local Iroh blob replication
+        run: python3 iroh-adapter/test_blobs.py
       - name: Shared STDIO, HTTP, and Iroh end-to-end
         run: |
           export BLOOD_MCP_BLOOD="$(command -v blood)"
