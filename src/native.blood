@@ -7,6 +7,7 @@ pub extern service Native {
     fn sha256(data: [u8], mut out: [u8]) -> i32 = "blood_mcp_sha256"
     fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "blood_mcp_hmac_sha256"
     fn rand_bytes(mut out: [u8]) -> i32 = "blood_mcp_rand_bytes"
+    fn distinct_rsa(left: [u8], right: [u8]) -> i32 = "blood_mcp_distinct_rsa"
     fn rsa_bits(pem: [u8]) -> i32 = "blood_mcp_rsa_bits"
     fn rs256_verify(pem: [u8], msg: [u8], sig: [u8]) -> i32 = "blood_mcp_rs256_verify"
     fn rsa_keygen(priv_path: [u8], pub_path: [u8]) -> i32 = "blood_mcp_rsa_keygen"

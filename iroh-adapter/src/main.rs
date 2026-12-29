@@ -1,3 +1,6 @@
+mod session;
+mod blobs;
+mod transport;
 use anyhow::{anyhow, bail, Result};
 use iroh::{Endpoint, EndpointId, EndpointAddr, SecretKey, endpoint::{presets, Connection}};
 use serde::{Deserialize, Serialize};
@@ -135,6 +138,7 @@ async fn forward_unix(sock: &str, host: &str, peer: &str, req: Request) -> Reply
 }
 
 struct Live {
+    server_id: String,
     peers: Mutex<Vec<PeerBind>>,
     counts: Mutex<HashMap<String, usize>>,
     conns: Mutex<Vec<(String, Connection)>>,
@@ -169,6 +173,15 @@ async fn handle(conn: Connection, state: Arc<Live>, host: Arc<String>, sock: Arc
         let Ok(Ok((mut send, mut recv))) = pair else { break };
         if recv.is_0rtt() { conn.close(1u32.into(), b"denied"); break }
         let parsed = timeout(DEADLINE, recv.read_to_end(MAX)).await;
+        if let Ok(Ok(bytes)) = &parsed {
+            if let Some(raw) = bytes.strip_prefix(blobs::PREFIX) {
+                let request = blobs::serve(raw, &path, &sock, &host, &peer, &state.server_id);
+                let out = timeout(DEADLINE, request).await.ok().and_then(Result::ok).unwrap_or_default();
+                if !matches!(timeout(DEADLINE, send.write_all(&out)).await, Ok(Ok(())))
+                    || send.finish().is_err() { break }
+                continue;
+            }
+        }
         let reply = match parsed {
             Ok(Ok(bytes)) => match serde_json::from_slice::<Request>(&bytes) {
                 Ok(req) => timeout(DEADLINE, forward_unix(&sock, &host, &peer, req)).await.unwrap_or_else(|_| refused(504)),
@@ -178,13 +191,13 @@ async fn handle(conn: Connection, state: Arc<Live>, host: Arc<String>, sock: Arc
         };
         let out = serde_json::to_vec(&reply)?;
         if out.len() > MAX_RESPONSE { break }
-        timeout(DEADLINE, send.write_all(&out)).await??;
-        send.finish()?;
+        if !matches!(timeout(DEADLINE, send.write_all(&out)).await, Ok(Ok(()))) || send.finish().is_err() { break }
     }
     {
         let mut counts = state.counts.lock().await;
         if let Some(n) = counts.get_mut(&peer) { *n = n.saturating_sub(1); }
     }
+    state.conns.lock().await.retain(|(_, c)| c.stable_id() != conn.stable_id());
     conn.close(0u32.into(), b"closed");
     Ok(())
 }
@@ -192,7 +205,8 @@ async fn handle(conn: Connection, state: Arc<Live>, host: Arc<String>, sock: Arc
 async fn endpoint(k: SecretKey, server: bool, local: bool, pair: bool) -> Result<Endpoint> {
     let mut b = if local { Endpoint::builder(presets::Minimal) } else { Endpoint::builder(presets::N0) };
     b = b.secret_key(k).max_tls_tickets(0).keylog(false);
-    if local { b = b.bind_addr("127.0.0.1:0")?; }
+    // bind_addr replaces defaults only for its own address family.
+    if local { b = b.clear_ip_transports().bind_addr("127.0.0.1:0")?; }
     if server {
         let alpns = if pair { vec![ALPN.to_vec(), PAIR_ALPN.to_vec()] } else { vec![ALPN.to_vec()] };
         b = b.alpns(alpns);
@@ -207,6 +221,7 @@ async fn server(args: &[String]) -> Result<()> {
     let peers = load_peers(&args[1])?;
     let ep = endpoint(key(&args[0])?, true, local, true).await?;
     let state = Arc::new(Live {
+        server_id: ep.id().to_string(),
         peers: Mutex::new(peers),
         counts: Mutex::new(HashMap::new()),
         conns: Mutex::new(Vec::new()),
@@ -303,6 +318,7 @@ fn mint_pair(state: &str, client: &str, label: &str) -> Result<()> {
 }
 
 async fn dispatch(conn: &Connection, token: &str, protocol: &str, message: Value) -> Result<Reply> {
+    transport::sample(conn);
     let (mut send, mut recv) = timeout(DEADLINE, conn.open_bi()).await??;
     let b = serde_json::to_vec(&Request { token: token.to_string(), protocol: protocol.to_string(), message })?;
     if b.len() > MAX { bail!("request too large") }
@@ -322,15 +338,21 @@ async fn connect_peer(ep: &Endpoint, addr: EndpointAddr, alpn: &[u8]) -> Result<
     Ok(conn)
 }
 
-async fn stdio(args: &[String]) -> Result<()> {
-    if args.len() != 5 { bail!("stdio KEY SERVER_ADDR_JSON SERVER_PUBLIC_ID TOKEN_FILE local|relay") }
+async fn stdio(args: &[String], signed: bool) -> Result<()> {
+    if signed && args.len()!=7 { bail!("wake-stdio KEY SERVER_ADDR_JSON SERVER_PUBLIC_ID TOKEN_FILE local|relay STATE SIGNED_INTENT") }
+    if !signed && args.len() != 5 { bail!("stdio KEY SERVER_ADDR_JSON SERVER_PUBLIC_ID TOKEN_FILE local|relay") }
     let addr: EndpointAddr = serde_json::from_slice(&private_read(&args[1])?)?;
     let expected: EndpointId = args[2].parse()?;
     if addr.id != expected { bail!("server public ID mismatch") }
     let local = match args[4].as_str() { "local" => true, "relay" => false, _ => bail!("invalid mode") };
-    let ep = endpoint(key(&args[0])?, false, local, false).await?;
+    let client = key(&args[0])?;
+    let wake = if signed { Some(session::authorize(args, client.public(), expected)?) } else { None };
+    let ep = endpoint(client, false, local, false).await?;
     if !local { timeout(DEADLINE, ep.online()).await?; }
-    let mut conn = connect_peer(&ep, addr.clone(), ALPN).await?;
+    let mut conn = match wake {
+        Some(intent) => session::reconnect(intent, args, &ep, addr.clone()).await?,
+        None => connect_peer(&ep, addr.clone(), ALPN).await?,
+    };
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let mut protocol = "2025-06-18".to_string();
@@ -460,18 +482,29 @@ async fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
         Some("keygen") if a.len() == 2 => keygen(&a[1]),
+        Some("blob-stage") if a.len() == 2 => blobs::stage(&a[1]).await,
+        Some("blob-fetch") => blobs::fetch(&a[1..]).await,
         Some("serve") => server(&a[1..]).await,
-        Some("stdio") => stdio(&a[1..]).await,
+        Some("stdio") => stdio(&a[1..], false).await,
+        Some("wake-stdio") => stdio(&a[1..], true).await,
         Some("pair") if a.len() == 4 => mint_pair(&a[1], &a[2], &a[3]),
         Some("enroll") => enroll(&a[1..]).await,
         Some("broker") if a.len() == 2 => broker(&a[1]).await,
-        _ => bail!("use keygen | serve | stdio | pair | enroll | broker"),
+        _ => bail!("use blob-stage | blob-fetch | keygen | serve | stdio | wake-stdio | pair | enroll | broker"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn local_endpoint_has_only_loopback_sockets() {
+        let ep = endpoint(SecretKey::generate(), true, true, false).await.unwrap();
+        assert!(!ep.bound_sockets().is_empty());
+        assert!(ep.bound_sockets().iter().all(|addr| addr.ip().is_loopback()));
+        ep.close().await;
+    }
+
     #[test]
     fn fixed_request_schema_denies_target_and_headers() {
         let valid = json!({"token":"fake.token","protocol":"2026-07-28","message":{"jsonrpc":"2.0","id":1,"method":"server/discover"}});

@@ -1,0 +1,16 @@
+[package]
+name = "postcard"
+version = "1.2.0"
+edition = "2024"
+publish = false
+
+# Re-export the exact source commit of postcard 1.2.0 without its default
+# heapless 0.7 dependency. Forward only features required by this locked graph.
+[dependencies]
+upstream = { package = "postcard", git = "https://github.com/jamesmunns/postcard", rev = "f02e1047fb7fcab023000aa63ffca06fea44836e", default-features = false }
+
+[features]
+default = []
+alloc = ["upstream/alloc"]
+use-std = ["upstream/use-std"]
+experimental-derive = ["upstream/experimental-derive"]

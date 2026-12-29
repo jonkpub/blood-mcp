@@ -28,6 +28,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net,
             run_http(state, home, port_flag(args))
         } else if mode == "agent-coordinator" {
             run_coordinator(state, home)
+        } else if mode == "synthetic-mesh-step" && args.len() == 2 {
+            let result = synthetic_mesh_step(state, home) catch { _ => return 1 }
+            std.sys.Stdio.write_out(std.json.encode(result)) ?? ()
+            0
         } else if mode == "e2e" {
             let bin = if args.len() > 2 { args[2].clone() } else { "./blood-mcp" }
             let iroh = if args.len() > 3 { args[3].clone() } else { "" }

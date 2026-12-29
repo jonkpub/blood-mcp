@@ -67,6 +67,16 @@ static EVP_PKEY *load_rsa_pem(const uint8_t *pem, size_t pem_n) {
     return key;
 }
 
+int32_t blood_mcp_distinct_rsa(const uint8_t *left, size_t left_n,
+                               const uint8_t *right, size_t right_n) {
+    EVP_PKEY *a = load_rsa_pem(left, left_n);
+    EVP_PKEY *b = load_rsa_pem(right, right_n);
+    int distinct = a && b && EVP_PKEY_eq(a, b) == 0;
+    EVP_PKEY_free(a);
+    EVP_PKEY_free(b);
+    return distinct;
+}
+
 int32_t blood_mcp_rsa_bits(const uint8_t *pem, size_t pem_n) {
     EVP_PKEY *key = load_rsa_pem(pem, pem_n);
     if (!key) return -1;

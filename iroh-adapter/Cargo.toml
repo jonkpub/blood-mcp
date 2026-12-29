@@ -14,3 +14,13 @@ hex = "0.4"
 sha2 = "0.10"
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+iroh-blobs = { version = "=0.105.0", default-features = false }
+bao-tree = { version = "=0.17.0", default-features = false }
+bytes = "=1.12.2"
+
+[dev-dependencies]
+noq = { version = "=1.7.0", default-features = false, features = ["rustls"] }
+
+# iroh-blobs and iroh-tickets enable postcard's legacy heapless default.
+[patch.crates-io]
+postcard = { path = "compat/postcard" }
