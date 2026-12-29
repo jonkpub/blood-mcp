@@ -6,7 +6,7 @@ Baseline: Blood 0.0.25 / PsychoScript 0.21.0 reference bridge at `94025c42`.
 
 - Owner-local project registration from a reviewed immutable manifest, with per-project allowlists, client/ref mapping, and configured limits.
 - Versioned non-destructive migration, dry run, health gates, and rollback. Whole-store portable export/import is unavailable pending reviewed transfer.
-- Compiler tools pinned to Blood 0.0.25: `blood_check`, `blood_show`, `blood_guide`.
+- Compiler tools pinned to Blood 0.0.26: `blood_check`, `blood_show`, `blood_guide`.
 - `check_agents_md` / `compare_agents_md` with inherited nested review. Instructions are never executed.
 - Parsed MCP protocol negotiation for 2026-07-28 and handshake revisions, principal-bound sessions, notification 202 responses, scoped durable events, and OAuth metadata without dynamic client registration.
 - `blood_test` / `blood_build` / `blood_wasm` remain disabled until filesystem, network and process isolation are verified.

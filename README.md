@@ -1,11 +1,11 @@
 # Blood MCP (sanitized public reference)
 
-A project-scoped MCP bridge for reviewing files and coordinating agents. This repository is implemented in **Blood 0.0.25** with a vendored **PsychoScript 0.21.0** Blood runtime used only as a confined policy/review interpreter. It contains bridge code and two synthetic placeholder documents. It includes **no live workspace, project source, training data, credentials, agent chat history, or evaluation results**.
+A project-scoped MCP bridge for reviewing files and coordinating agents. This repository is implemented in **Blood 0.0.26** with a vendored **PsychoScript 0.21.0** Blood runtime used only as a confined policy/review interpreter. It contains bridge code and two synthetic placeholder documents. It includes **no live workspace, project source, training data, credentials, agent chat history, or evaluation results**.
 
 ## Capabilities
 
 - MCP tools for synthetic artifacts, virtual workspace listing/history/read/search/apply, dry-run preview, diff, revert, text-only symbol/caller/diagnostic review, agent status, and isolated guidance.
-- Owner-local project registration, versioned migration/rollback, Blood 0.0.25 compiler diagnostics/docs, AGENTS.md review, scoped event feeds, and disabled execution tools pending verified isolation.
+- Owner-local project registration, versioned migration/rollback, Blood 0.0.26 compiler diagnostics/docs, AGENTS.md review, scoped event feeds, and disabled execution tools pending verified isolation.
 - Atomic multi-file edits on **per-client review branches**, conditioned on revision and file hashes. Immutable synthetic baseline (`main`), bounded storage/history, rejected traversal and symlinks.
 - Owner-local coordinator CLI. Guidance is bounded and idempotent. Submitting client labels are visible only to the coordinator.
 - Local STDIO with bounded framing (512 KiB). Loopback Streamable HTTP with RS256 access tokens, Host/Origin checks, duplicate-header rejection, and per-tool scopes.
@@ -16,36 +16,48 @@ This is a reference, not a production-hosted service. Register real project data
 
 | Component | Version |
 |---|---|
-| Blood | 0.0.25 |
+| Blood | 0.0.26 |
 | PsychoScript Blood runtime | 0.21.0 (vendored, MIT) |
 | MCP protocol | 2026-07-28 plus handshake 2025-11-25 / 2025-06-18 via Blood `pkg/mcp` |
 | RS256 / SHA-256 | OpenSSL 3 via FFI (see [CRYPTO.md](CRYPTO.md)) |
 
 ## Build and test
 
-Requires Blood 0.0.25, Clang, Git, OpenSSL development headers, and SQLite development headers.
+Requires Blood 0.0.26, Clang, Git, OpenSSL development headers, and SQLite development headers.
 
 ```sh
 blood pkg fetch
 blood check
 blood test --all-reaching
 blood build blood_mcp.main -o ./blood-mcp
+export BLOOD_MCP_CHECK_CACHE="$(mktemp -d "$HOME/blood-check.XXXXXXXX")"
 ./blood-mcp e2e "$PWD" "$PWD/blood-mcp"
 ```
+
+For snapshots inside a larger checkout, set `BLOOD_MCP_CHECK_CACHE` to an absolute, owner-only directory (0700) outside that checkout. The owner sets this variable on the server. Each `blood_check` uses a fresh private subdirectory for HOME and BLOOD_DB and attempts cleanup after the call. Without the variable the compiler uses its original sibling directory. Keep the cache on private storage and remove abandoned caches after shutdown.
 
 The end-to-end harness is Blood. Pass the Iroh adapter binary as a third argument to include pairing, connection reuse, resource discovery, revocation teardown, scope checks, token rotation, and broker renewal.
 
 ## Start
 
+After building, use the executable [start.sh](start.sh) from the repository root. Initialize the synthetic demo once in a **new** directory under a trusted parent. For an existing registered state, skip initialization.
+
 ```sh
-umask 077
-export BLOOD_MCP_HOME="$PWD"
-./blood-mcp init /path/to/new-private-state
-./blood-mcp stdio /path/to/new-private-state --client ClientA
-# Explicit trusted owner-only local write enablement: add --allow-write.
+./start.sh init "$HOME/blood-mcp-demo"
+./start.sh stdio "$HOME/blood-mcp-demo" ClientA
 ```
 
-`--client` is a local queue and review-branch namespace, not authentication. Local STDIO defaults to read-only. `--allow-write` is an operator flag, not authentication, and cannot secure an otherwise unrestricted same-OS-user agent. Keep the coordinator and private state under a separate OS identity from untrusted agent processes.
+For a local MCP client, set the command to the absolute path of `start.sh` and pass `stdio`, the absolute state path and optionally a client label as separate arguments. The launcher sets `BLOOD_MCP_HOME` from its own location, keeps STDIO read-only and reserves stdout for MCP. The default label is `ClientA`. A label selects a queue and review branch. It does not authenticate the caller. Only a trusted owner should use the native binary's `--allow-write` flag. Keep the coordinator and private state under a separate OS identity from untrusted agent processes.
+
+For authenticated service mode, configure [OAuth](#authenticated-remote-mcp) first. Choose one command and keep it in the foreground.
+
+```sh
+./start.sh http "$HOME/blood-mcp-demo" 8716
+# Or, after configuring Iroh, replace the example host with the resource hostname.
+./start.sh iroh "$HOME/blood-mcp-demo" project.example.invalid local
+```
+
+HTTP binds to loopback. Iroh starts that backend on port 8716 and passes a fresh private Unix socket to the adapter. It requires Bash 4.3+, [service.key and peers.json](iroh-adapter/README.md) in the state directory, and a built adapter at `iroh-adapter/target/debug/blood-mcp-iroh` or the owner-set `BLOOD_MCP_IROH` path. Keep the state path short enough for a Unix socket. Protect the address JSON printed on stdout. The default is `local`. Select `relay` only with owner approval. Stop with Ctrl-C or SIGTERM. The launcher shuts down both processes if either exits.
 
 Owner coordinator (JSON on stdin):
 

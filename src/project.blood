@@ -131,7 +131,9 @@ pub fn write_schema(state: str, version: u64, mode: str) needs { std.sys.Fs, Nat
     std.text.push_u64(mut s, version)
     s.push(",\"mode\":")
     s.push(std.json.encode(mode))
-    s.push(",\"blood\":\"0.0.25\",\"psychoscript\":\"0.21.0\"}")
+    s.push(",\"blood\":")
+    s.push(std.json.encode(BLOOD_PIN))
+    s.push(",\"psychoscript\":\"0.21.0\"}")
     write_private_text(schema_path(state), s)?
 }
 
