@@ -4,7 +4,7 @@ Iroh can connect two authenticated endpoints using QUIC, with relay fallback. An
 
 A normal MCP client speaks STDIO or Streamable HTTP. A client-side adapter receives MCP requests and carries **bounded framed** messages (512 KiB, matching this bridge's STDIO limit) over an authenticated Iroh stream. A server-side adapter forwards only those messages to the private MCP entry point.
 
-This repository's Blood bridge already supports authenticated Streamable HTTP on loopback and bounded STDIO. An Iroh adapter should tunnel to that listener so Host, bearer authorization, audience, and TLS validation still apply. Do not expose a generic network or shell forwarder.
+The adapter forwards MCP over the private Unix socket with a fixed Host and the authenticated peer identity. The backend also listens on loopback. [Scoped blob replication](iroh-adapter/BLOBS.md) uses the same peer boundary with a separate pull command and explicit grants. Do not expose a generic network or shell forwarder.
 
 ## Pairing, binding, and teardown
 
