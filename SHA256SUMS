@@ -54,8 +54,8 @@ ac2f15fdd2b5485ce39773eb0e4d1b4f52812d05bdff76c56932ac644bdd84aa  ./src/compiler
 2b14fd3008ed7000a2eb22ca2e8aa7764dfd9e5ddc903eb72c54e4a0bcf87264  ./src/http.blood
 6707aa89200f120f43f7ec3a3cf6d0eb2154b418265069aa7e938c6706c0a34a  ./src/issue2_tests.blood
 f4caf4311243368878bc0f2c3aec6624374bdf7efa65bda97ed6f5e39dc5b65a  ./src/main.blood
-f0e05aa7c102d452a742da767f8d0d3a8813bdc424a324ab3e7a620b875a6aea  ./src/mesh.blood
-4167cbc654634536f7db595e7bd8c85d9a0198dcd5f326257ea58d1d26b88475  ./src/mesh_tests.blood
+30c82f6d9337c6b62524b897f38e238bf558a29bca32cf928ec4920d0ad3ee63  ./src/mesh.blood
+12784b8f528daf46fe6c885eaaf4b31df615e8de097063769819c698ed8b0293  ./src/mesh_tests.blood
 48bca72ee7afaf6aebe7138abf7c24f7dbb556271b22dc1bb4bfbc94cc45401b  ./src/migrate.blood
 be74952d4aa7e404bf76c6452f0b89d18df4bd33eb414dafee3e036b38071a1c  ./src/native.blood
 085ab3cc23c8d6159b1630d679562a20534d03d2a565bd61377f16036a3dbcff  ./src/paths.blood

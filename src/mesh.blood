@@ -543,6 +543,7 @@ pub fn mesh_reduce(st_in: MeshState, seq: u64, ev: MeshEventPayload) -> MeshStat
         if st.session_state == MESH_SESSION_HIBERNATING || st.session_state == MESH_SESSION_DISCONNECTED {
             st.session_state = MESH_SESSION_WAKING_UNVERIFIED
         }
+        st.session_id = ev.session_id.clone()
         st.feedback_nonce = ev.wake_id.clone()
         st.feedback_principal = ev.principal_hash.clone()
         st.last_wake_at = ev.wake_at
@@ -1017,6 +1018,10 @@ priv fn mesh_dispatch_tx(coord: MeshCoordinator, env: MeshEnvelope, now_s: i64, 
 
     if env.kind == "wake" || env.kind == "wake_feedback" || env.kind == "reconnect" {
         require(env.expected_epoch == st.epoch, "stale_epoch")?
+        require(env.session_id.len() >= 16 && (st.session_id == env.session_id || (st.session_id.len() == 0 && env.kind == "wake")), "session_mismatch")?
+    }
+    if env.kind == "claim" && st.session_id.len() > 0 {
+        require(env.session_id == st.session_id, "session_mismatch")?
     }
     if env.kind == "mark_unavailable" {
         require(!env.worker_present && !env.launcher_present, "both worker and launcher must be absent for unavailable")?
@@ -1064,6 +1069,7 @@ priv fn mesh_dispatch_tx(coord: MeshCoordinator, env: MeshEnvelope, now_s: i64, 
             kind: "session_woke",
             principal_hash: env.principal_hash.clone(),
             wake_id: env.nonce.clone(),
+            session_id: env.session_id.clone(),
             epoch: st.epoch,
             wake_at: now_s,
             wake_attempts: next_attempts,

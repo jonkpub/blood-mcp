@@ -596,6 +596,7 @@ test "mesh cancellation, checkpoint layout fallback, and native alarm calculatio
         expected_epoch: 1,
         resource_hash: coord.resource_hash.clone(),
         principal_hash: p1_hash.clone(),
+        session_id: "1234567890abcdef",
         nonce: "c100000000000005",
         issued_at: now + 65,
         expires_at: now + 185,
@@ -718,6 +719,22 @@ test "mesh never treats spawn or wake receipt as readiness, enforces 15s cooldow
     assert r_wake.last_wake_at == now + 10 && r_wake.wake_attempts == 1 && r_wake.wake_window_deadline == now + 130
 
     // `delivered: true` wake feedback MUST NOT reset wake_attempts or mark ready!
+    let wrong_session = signed_raw(MeshEnvelope {
+        kind: "wake_feedback",
+        expected_epoch: 1,
+        wake_id: "d100000000000007",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: "aaaaaaaaaaaaaaaa",
+        nonce: "d10000000000007a",
+        issued_at: now + 10,
+        expires_at: now + 130,
+        wake_http_status: 200,
+        wake_delivered: true,
+        wake_retry_after_s: -1,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }
+    assert dispatch_err(coord, wrong_session, now + 10) == "session_mismatch"
     let r_deliv = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
         kind: "wake_feedback",
         expected_epoch: 1,
@@ -1029,6 +1046,7 @@ test "mesh both worker and launcher absent yields unavailable; terminated reject
         expected_epoch: 1,
         resource_hash: coord.resource_hash.clone(),
         principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
         nonce: "f100000000000004",
         issued_at: now + 5,
         expires_at: now + 125,
@@ -1083,7 +1101,7 @@ test "mesh both worker and launcher absent yields unavailable; terminated reject
         kind: "terminate",
         resource_hash: coord.resource_hash.clone(),
         principal_hash: p1_hash.clone(),
-        session_id: new_sess,
+        session_id: new_sess.clone(),
         provider_class: "cloud_vm",
         nonce: "f100000000000009",
         issued_at: now + 12,
@@ -1096,6 +1114,7 @@ test "mesh both worker and launcher absent yields unavailable; terminated reject
         expected_epoch: 2,
         resource_hash: coord.resource_hash.clone(),
         principal_hash: p1_hash.clone(),
+        session_id: new_sess,
         nonce: "f100000000000010",
         issued_at: now + 30,
         expires_at: now + 150,
