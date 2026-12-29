@@ -25,6 +25,15 @@ jobs:
           blood lint || true
           blood test --all-reaching
           blood build blood_mcp.main -o ./blood-mcp
+      - name: Check the read-only launcher
+        run: |
+          launcher="$PWD/start.sh"
+          cd "$(mktemp -d)"
+          "$launcher" init "demo state"
+          "$launcher" stdio "demo state" </dev/null
+          if "$launcher" init "demo state"; then exit 1; fi
+          if "$launcher" stdio "demo state" --allow-write </dev/null; then exit 1; fi
+          if "$launcher" http "demo state"; then exit 1; fi
       - name: Install Rust for the Iroh adapter
         run: |
           rustup toolchain install stable --profile minimal

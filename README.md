@@ -40,15 +40,24 @@ The end-to-end harness is Blood. Pass the Iroh adapter binary as a third argumen
 
 ## Start
 
+After building, use the executable [start.sh](start.sh) from the repository root. Initialize the synthetic demo once in a **new** directory under a trusted parent. For an existing registered state, skip initialization.
+
 ```sh
-umask 077
-export BLOOD_MCP_HOME="$PWD"
-./blood-mcp init /path/to/new-private-state
-./blood-mcp stdio /path/to/new-private-state --client ClientA
-# Explicit trusted owner-only local write enablement: add --allow-write.
+./start.sh init "$HOME/blood-mcp-demo"
+./start.sh stdio "$HOME/blood-mcp-demo" ClientA
 ```
 
-`--client` is a local queue and review-branch namespace, not authentication. Local STDIO defaults to read-only. `--allow-write` is an operator flag, not authentication, and cannot secure an otherwise unrestricted same-OS-user agent. Keep the coordinator and private state under a separate OS identity from untrusted agent processes.
+For a local MCP client, set the command to the absolute path of `start.sh` and pass `stdio`, the absolute state path and optionally a client label as separate arguments. The launcher sets `BLOOD_MCP_HOME` from its own location, keeps STDIO read-only and reserves stdout for MCP. The default label is `ClientA`. A label selects a queue and review branch. It does not authenticate the caller. Only a trusted owner should use the native binary's `--allow-write` flag. Keep the coordinator and private state under a separate OS identity from untrusted agent processes.
+
+For authenticated service mode, configure [OAuth](#authenticated-remote-mcp) first. Choose one command and keep it in the foreground.
+
+```sh
+./start.sh http "$HOME/blood-mcp-demo" 8716
+# Or, after configuring Iroh, replace the example host with the resource hostname.
+./start.sh iroh "$HOME/blood-mcp-demo" project.example.invalid local
+```
+
+HTTP binds to loopback. Iroh starts that backend on port 8716 and passes a fresh private Unix socket to the adapter. It requires Bash 4.3+, [service.key and peers.json](iroh-adapter/README.md) in the state directory, and a built adapter at `iroh-adapter/target/debug/blood-mcp-iroh` or the owner-set `BLOOD_MCP_IROH` path. Keep the state path short enough for a Unix socket. Protect the address JSON printed on stdout. The default is `local`. Select `relay` only with owner approval. Stop with Ctrl-C or SIGTERM. The launcher shuts down both processes if either exits.
 
 Owner coordinator (JSON on stdin):
 
