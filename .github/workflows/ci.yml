@@ -47,6 +47,8 @@ jobs:
         run: python3 iroh-adapter/test_blobs.py
       - name: Signed wake and idle reconnect
         run: python3 -B iroh-adapter/test_session.py
+      - name: Recover stopped synthetic Blood worker
+        run: python3 -B iroh-adapter/test_recovery.py
       - name: Shared STDIO, HTTP, and Iroh end-to-end
         run: |
           export BLOOD_MCP_BLOOD="$(command -v blood)"

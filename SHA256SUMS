@@ -1,4 +1,4 @@
-dd46bd46b587536d112e88d82a6fac234c0f7b1643682216f6bd664f8eb816f0  ./.github/workflows/ci.yml
+e95dbe2514fa0cb3a199ec509d9cec73cf3a4f7bde71c22e612555ab6550a2b7  ./.github/workflows/ci.yml
 86d1416173305472b694ad77145dc033ca2c0cf954d9ef654669c1bb2d73b0a0  ./.gitignore
 a5f5a7c1a17a35f2d594440b13c23d84fb9cb74a3852055cb2f807e9f5bfa646  ./CRYPTO.md
 d78aa008c65b16fdf680a88b3a73f720dad3f43c90c3ed0781eeda900a5a4503  ./DEPLOY.md
@@ -17,14 +17,17 @@ e6216970b49286de1ccfa17aa2a315d36d04bf9dbcd82b16c9e197256bc3941c  ./fixtures/com
 f2f6d694d9a9d157a08c6ba0ccd38e33d4370ceb2c2ffa51db7b5d41214023cf  ./iroh-adapter/Cargo.lock
 8bd62788fe97d2193057e8727a12a4de013cad7f3ba570c692b14f21ae884b75  ./iroh-adapter/Cargo.toml
 6d8bad199a552ac1a79fcf71d61c2711493338a131ef1ecf26275039bfe7640d  ./iroh-adapter/README.md
-560672609587dd3c5ea1819375ed54a4b83546cd1444da8762b298877b984ae9  ./iroh-adapter/SESSION.md
+1a89da44b166c34773b19036c96308fb0ded0a2aaf43ca1de7d56d3910753a02  ./iroh-adapter/RECOVERY.md
+0652a10a9a6c1a9fab137bb1c9691669a820e28134f062ff4d128c00f058e71e  ./iroh-adapter/SESSION.md
 e703815188543f206514b18171fa9387bb5b4c7044777ce141dc9db9ea9e4eaf  ./iroh-adapter/compat/postcard/Cargo.toml
 7da9437ea312c14b29efe342cc5f6529ee766b1db9be2e790886d3d030b4b48d  ./iroh-adapter/compat/postcard/src/lib.rs
+aff33fc0321c5b44a86dc96a0700ceb34c3707a752086e30f224d91a34e3741a  ./iroh-adapter/local_recovery.py
 3787f69c4bf7e05ded82c36f59171410a550dcb5ed4a4cdfdbb5a1426cf6ff1f  ./iroh-adapter/src/blobs.rs
 6bc856d32105053cb46fc85e7e1fdae62d111fc4cba59b8520fa3abcb56d51d8  ./iroh-adapter/src/main.rs
 e7cac3fce59460ff0af111be8cd898396a7fc365dda3357f80ec2a4b82a8b287  ./iroh-adapter/src/session.rs
 80fd6f412231b4e468eb1806e648061d9f58b057e4d2bf97ac1fbd9fff185afb  ./iroh-adapter/src/transport.rs
 1e666d1ea83c9ec61cee2cf0c4f580c7ca208a14172f6582f46606202db205e4  ./iroh-adapter/test_blobs.py
+42d30a985335a9008b5b92eae605eec3916bfa8d5524eb742cbd1c86751a43fe  ./iroh-adapter/test_recovery.py
 8daf4b579b93069c740de9fe5ae19ae4bfd655a03059e847367590ef99fef69e  ./iroh-adapter/test_session.py
 f2b2ee561849ae9c0d58f0792c908256260000fae5b62fed8c5cb3ca5e000935  ./native/host.c
 12a8953b88f3b5263fc3e3eb60e2c4b7b9f17bf3537dbb3458a541c3b66bb800  ./package.blood

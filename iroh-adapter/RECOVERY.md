@@ -1,0 +1,22 @@
+# Stopped worker acceptance gate
+
+Run `python3 -B iroh-adapter/test_recovery.py` from the repository root after the locked adapter and native Blood builds. Requires Linux, procps, OpenSSL, Git, Python 3.10+, Bash 4.3+ and a free loopback port 8716. This fixture generates disposable identities, a synthetic read bearer and a private journal. It uses the actual `start.sh iroh STATE project.example.invalid local` service, which includes the Blood backend and the Iroh server. It never contacts an external registry or relay.
+
+## What authorizes a restart
+
+The independent foreground owner process is `python3 -B iroh-adapter/local_recovery.py --allow-synthetic-local-restart STATE`. Only the trusted owner can invoke it and supply its private control pipe. Keep the executable, environment, isolated 0700 state tree, credentials and local launcher under a trusted account. The fixture colocates client and server for testing. Never grant a remote agent write access to these files.
+
+A local owner explicitly stages one `allow-restart.json` per launch. It binds the independent server pin, SHA-256 of the exact signed intent file, acknowledged checkpoint sequence, baseline revision and file digest. The test's `arm` function demonstrates issuance. Only this local permit authorizes starting the fixed process. A wake hint alone cannot authorize it. The launcher checks the active binding and consumes the permit before starting. The [signed reconnect](SESSION.md) then verifies the Ed25519 signature and OAuth via the adapter. A fresh permit and, after a consumed reconnect, a new signed epoch are required on failure.
+
+The durable transport receipt in `journal/session.json` only records a successful connection probe. The launcher emits `ready` only after an authenticated Iroh `workspace_read` of the synthetic anchor at main matches the acknowledged revision, reported digest and independently hashed complete bytes. The address is available locally in `local-worker-address.json` for a second pinned client. This file may become stale after a crash. Treat it only as a route hint. No checkpoint is advanced by a wake or probe.
+
+## Interface for the coordinator
+
+Preserve the [published signaling contract](https://github.com/jonkpub/iroh-signaling/tree/774d8c562c90cfa7c07cec052971a1d5d40b20a4). The owner bridge authenticates the assigned sender and host generation, then forwards only the literal line `wake` on its private pipe. The other accepted lines are `control-down`, `control-up` and owner-local `status`. Neither the project nor any path, digest, endpoint, token, command or intent travels on this pipe. Keep the cursor and operation mapping in trusted owner state.
+
+- `running` means a child process exists. A successful spawn, wake delivery or transport probe does not establish checkpoint readiness.
+- `worker-exited` means no live worker. A new permitted wake can start one. Control loss leaves a healthy worker alone. A missing launcher returns `unavailable` at the caller. Closing the control pipe terminates this disposable harness.
+- `cooldown N` asks the caller to wait at least N seconds. Keep one budget per host and generation. Feed the original HTTP status and parsed response into `WakeBudget.feedback`. Respect offline and 429 retry hints, stop on a null hint, and cap at five attempts in 120 seconds. Successful delivery does not reset the budget. Only a verified read resets the attempt count. The server remains authoritative across launcher restarts.
+- `checkpoint-mismatch`, `denied` or `unavailable` never authorize downstream work. A failed probe tears down a newly started child. No idle timers, automatic heartbeat, arbitrary execution, cloud provisioning or paid resources.
+
+The [connector example](https://github.com/jonkpub/iroh-signaling/blob/774d8c562c90cfa7c07cec052971a1d5d40b20a4/examples/blood-mcp/connect.mjs#L38-L60) starts plain stdio, treats spawn as connected and stops on child exit. Its [HTTP helper](https://github.com/jonkpub/iroh-signaling/blob/774d8c562c90cfa7c07cec052971a1d5d40b20a4/src/client.mjs#L18-L24) discards non-OK bodies. The [worker](https://github.com/jonkpub/iroh-signaling/blob/774d8c562c90cfa7c07cec052971a1d5d40b20a4/src/index.js#L220-L232) enforces a 15-second wake interval. This isolated gate simulates that metadata boundary and tests the cooldown locally. No live WebSocket hibernation, managed VM resume, remote peer or provider lifecycle action is exercised.
