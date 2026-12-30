@@ -1,7 +1,7 @@
 # Local checkpoint observation gate
 
 This opt-in experiment uses only the disposable synthetic project and the
-existing read-only test OAuth configuration. Run with Blood 0.0.26, OpenSSL 3,
+existing read-only test OAuth configuration. Run with Blood 0.0.28, OpenSSL 3,
 Node 24 and the locked debug Iroh adapter built per CI.
 
 ```sh

@@ -16,8 +16,6 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
-      - name: Check isolated wake object with local SQLite
-        run: node --test mesh-do/test/*.mjs
       - name: Install Blood 0.0.28
         run: |
           curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
@@ -33,7 +31,10 @@ jobs:
           blood check
           blood lint || true
           TMPDIR="$(mktemp -d "$RUNNER_TEMP/mesh.XXXXXXXX")" BLOOD_MCP_HOME="$PWD" BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching
+          (cd mesh-do/blood-kernel && blood check --all-errors && blood lint --format=compact && BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching)
           blood build blood_mcp.main -o ./blood-mcp
+      - name: Check isolated wake object with local SQLite
+        run: node --test mesh-do/test/*.mjs
       - name: Replay the sanitized Transfuse HTTP collection
         run: python3 docs/verify-transfuse.py
       - name: Check the read-only launcher

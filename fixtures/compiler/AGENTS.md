@@ -2,7 +2,7 @@
 
 ## Setup
 
-Install Blood 0.0.26 and run `blood check`.
+Install Blood 0.0.28 and run `blood check`.
 
 ## Test
 
