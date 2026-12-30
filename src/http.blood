@@ -367,19 +367,15 @@ priv fn parse_http(raw: str) -> Parsed {
 }
 
 priv fn ascii_lower_http(s: str) -> str {
-    let out = ""
-    for c in std.text.chars(s) {
-        if c >= 'A' && c <= 'Z' {
-            let b = std.bytes.Bytes.new()
-            b.push_byte((c + 32).to_u8())
-            out.push(b.to_str() ?? "")
+    let b = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(s) {
+        if byte >= 'A' && byte <= 'Z' {
+            b.push_byte(byte + 32)
         } else {
-            let b = std.bytes.Bytes.new()
-            b.push_byte(c.to_u8())
-            out.push(b.to_str() ?? "")
+            b.push_byte(byte)
         }
     }
-    out
+    b.to_str() ?? ""
 }
 
 priv fn header(req: HttpReq, name: str) -> Option<str> {
@@ -488,7 +484,7 @@ pub fn handle_rpc_ex(mut rt: Runtime, payload: str) -> RpcHttp needs { std.sys.F
             }
             .ReadResource(request) => {
                 let body = read_resource(rt, request.uri) catch { _ => "{\"error\":\"not found\"}" }
-                let _ = session.reply_resource_contents(request.id, [.Text { uri: request.uri, mime_type: .Some("text/plain"), text: body }])
+                try { let _ = session.reply_resource_contents(request.id, [.Text { uri: request.uri, mime_type: .Some("text/plain"), text: body }])? } catch { _ => () }
             }
             .ListResources(request) => {
                 let _ = session.reply_resources(request.id, resource_page(rt, request.cursor))

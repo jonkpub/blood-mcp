@@ -1,7 +1,7 @@
 # Local checkpoint observation gate
 
 This opt-in experiment uses only the disposable synthetic project and the
-existing read-only test OAuth configuration. Run with Blood 0.0.26, OpenSSL 3,
+existing read-only test OAuth configuration. Run with Blood 0.0.28, OpenSSL 3,
 Node 24 and the locked debug Iroh adapter built per CI.
 
 ```sh
@@ -43,9 +43,13 @@ provider operation is exercised.
    lowercase fixed-width SHA-256 revision and content digests. No OAuth
    claims or new access tokens are issued.
 4. The one-step local `blood-mcp synthetic-mesh-step DIRECTORY` command
-   verifies both signatures against distinct RSA keys, checks the pin,
-   lease, session, challenge and epoch, and atomically consumes the nonce
-   and records readiness. The observer removes the transient signature.
+   verifies the owner's Ed25519 `wake.json` intent via OpenSSL 3
+   `EVP_PKEY_ED25519` (checking `session`, `principal == pin.owner` distinct
+   from `peer` and `server`, `action == "reconnect"`, `checkpoint`, `epoch`,
+   `operation`, `nonce`, and `<= 120s` TTL), verifies both RS256 signatures
+   against distinct RSA keys, checks the pin, lease, session, challenge and
+   epoch, and atomically consumes the nonce and records readiness. The
+   observer removes both transient `observation.sig` and `wake.json`.
    Removing the private enabled marker disables subsequent invocations.
    A new host or replacement enrollment needs separate owner initialization.
    The adapter accepts no effect or provider lifecycle commands.
@@ -53,10 +57,9 @@ provider operation is exercised.
 ## Limits
 
 The coordinator trusts the enrolled observer's account of a point-in-time
-read. It does not verify a QUIC transcript, independently re-read data or
-validate the Ed25519 intent itself. A compromised observer plus holder can
-lie. The fixture separates keys and directories under a single trusted OS
-user. It cannot isolate hostile same-user processes. Protect the observer,
+read. It does not verify a QUIC transcript or independently re-read data.
+A compromised observer plus holder can lie about the read. The fixture
+separates keys and directories under a single trusted OS user. It cannot isolate hostile same-user processes. Protect the observer,
 clock, database, binaries and local files. Serialize owner configuration
 changes with requests. Revocation prevents future acceptance, without
 retroactively invalidating an already committed observation or stopping a

@@ -1124,3 +1124,288 @@ test "mesh both worker and launcher absent yields unavailable; terminated reject
     mesh_close(coord)
   }
 }
+
+priv fn compact_err(coord: MeshCoordinator, now_s: i64, keep_tail: u64) -> str needs { Native } {
+    let _ = mesh_compact(coord, now_s, keep_tail) catch {
+        err => return err.message
+    }
+    "OK"
+}
+
+priv fn wake_err(db: i64) -> str needs { Native } {
+    let _ = mesh_wake(db) catch {
+        err => return err.message
+    }
+    "OK"
+}
+
+priv fn run_settled_op(
+    coord: MeshCoordinator,
+    p_hash: str,
+    p_priv: str,
+    kid: str,
+    op_id: str,
+    nonce_prefix: str,
+    rev_dig: str,
+    req_dig: str,
+    rcpt_dig: str,
+    now_s: i64,
+) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+    let n1 = nonce_prefix.clone()
+    n1.push("1")
+    let n2 = nonce_prefix.clone()
+    n2.push("2")
+    let n3 = nonce_prefix.clone()
+    n3.push("3")
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: n1,
+        issued_at: now_s,
+        expires_at: now_s + 120,
+        deadline_s: now_s + 300,
+        revision_digest: rev_dig.clone(),
+        request_digest: req_dig.clone(),
+        kid: kid.clone(),
+    }, p_priv.clone())?, now_s)?
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "start",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: n2,
+        issued_at: now_s,
+        expires_at: now_s + 120,
+        expected_epoch: 1,
+        kid: kid.clone(),
+    }, p_priv.clone())?, now_s)?
+    mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p_hash.clone(),
+        op_id: op_id.clone(),
+        nonce: n3,
+        issued_at: now_s,
+        expires_at: now_s + 120,
+        expected_epoch: 1,
+        revision_digest: rev_dig.clone(),
+        request_digest: req_dig.clone(),
+        receipt_digest: rcpt_dig.clone(),
+        kid: kid.clone(),
+    }, p_priv)?, now_s)?
+}
+
+test "mesh_compact atomically checkpoints, prunes old events and expired nonces, preserves monotonic seq and receipts, and paginates wake" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_010_000
+    let rev = test_hex64("rev-compact-1") catch { e => fail e }
+    let req0 = test_hex64("req-compact-0") catch { e => fail e }
+    let rcpt0 = test_hex64("rcpt-compact-0") catch { e => fail e }
+
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "aa00000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 300,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let r_ready = verify_ready_step(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", "aa00000000000002", now, 1, 0, "", rev.clone(), "compact-auth-read") catch { e => fail e }
+    assert r_ready.ready
+
+    // 14 settled ops -> > 40 events (exceeds MESH_WAKE_PAGE_LIMIT = 32)
+    let op0 = "10000000000000000000000000000000"
+    let first_rcpt_sig = ""
+    for i in 0..14 {
+        let op_id = "1000000000000000000000000000000"
+        std.text.push_u64(mut op_id, i)
+        let np = "cc000000000000"
+        std.text.push_u64(mut np, i)
+        let req_dig = if i == 0 { req0.clone() } else {
+            let t = "req-compact-"
+            std.text.push_u64(mut t, i)
+            test_hex64(t) catch { e => fail e }
+        }
+        let rcpt_dig = if i == 0 { rcpt0.clone() } else {
+            let t = "rcpt-compact-"
+            std.text.push_u64(mut t, i)
+            test_hex64(t) catch { e => fail e }
+        }
+        let res = run_settled_op(coord, p1_hash, p1_priv, "k-p1", op_id, np, rev, req_dig, rcpt_dig, now) catch { e => fail e }
+        if i == 0 {
+            if res.receipt is .Some(rcpt) {
+                first_rcpt_sig = rcpt.sig_b64url
+            } else {
+                fail reject("missing receipt")
+            }
+        }
+    }
+
+    let st_before = mesh_wake(coord.db) catch { e => fail e }
+    assert st_before.seq > 40 && st_before.receipts.len() == 14 && st_before.mailbox.len() == 14
+
+    // Compact keeping a 2-event tail
+    let c1 = mesh_compact(coord, now + 50, 2) catch { e => fail e }
+    assert c1.checkpoint_seq == st_before.seq && c1.pruned_events == st_before.seq - 2 && c1.retained_events == 2 && is_hex64(c1.checkpoint_digest)
+
+    // Compact with keep_tail = 0 after nonces expire (expires_at = now + 120)
+    let c2 = mesh_compact(coord, now + 400, 0) catch { e => fail e }
+    assert c2.checkpoint_seq == st_before.seq && c2.pruned_events == 2 && c2.retained_events == 0 && c2.retained_nonces == 0
+
+    // Rehydrate with 0 rows in mesh_events
+    let st_after = mesh_wake(coord.db) catch { e => fail e }
+    assert st_after.seq == st_before.seq && st_after.epoch == 1 && st_after.receipts.len() == 14 && st_after.mailbox.len() == 14
+
+    // Post-compaction enqueue keeps AUTOINCREMENT seq strictly monotonic
+    let new_enq = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: "20000000000000000000000000000099",
+        nonce: "dd00000000000001",
+        issued_at: now + 401,
+        expires_at: now + 521,
+        deadline_s: now + 700,
+        revision_digest: rev.clone(),
+        request_digest: test_hex64("req-post-compact") catch { e => fail e },
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 401) catch { e => fail e }
+    // Post-compaction enqueue at now+401 (after 300s lease expired) lazily appends
+    // lease_expired (seq+1) then op_enqueued (seq+2), keeping AUTOINCREMENT monotonic.
+    assert new_enq.seq == st_before.seq + 2
+
+    // Idempotent replay and conflicting reuse against compacted settled op
+    let replay = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op0.clone(),
+        nonce: "dd00000000000002",
+        issued_at: now + 401,
+        expires_at: now + 521,
+        expected_epoch: 1,
+        revision_digest: rev.clone(),
+        request_digest: req0,
+        receipt_digest: rcpt0.clone(),
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now + 401) catch { e => fail e }
+    assert replay.ok && replay.idempotent_replay
+    if replay.receipt is .Some(rcpt) {
+        assert rcpt.sig_b64url == first_rcpt_sig
+    } else {
+        fail reject("missing replayed receipt")
+    }
+
+    let conflict = signed_raw(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op0,
+        nonce: "dd00000000000003",
+        issued_at: now + 401,
+        expires_at: now + 521,
+        expected_epoch: 1,
+        revision_digest: rev,
+        request_digest: test_hex64("req-conflict") catch { e => fail e },
+        receipt_digest: rcpt0,
+        kid: "k-p1",
+    }, p1_priv) catch { e => fail e }
+    assert dispatch_err(coord, conflict, now + 401) == "idempotency_conflict"
+
+    // Observation-bound coordinator refuses compaction
+    let bound_coord = coord
+    bound_coord.binding = test_hex64("obs-pin") catch { e => fail e }
+    assert compact_err(bound_coord, now + 402, 0) == "compaction disabled on observation fixture"
+    mesh_close(coord)
+  }
+}
+
+test "mesh_wake fails closed on incompatible checkpoint after compaction and handles large checkpoint payloads" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_020_000
+    let rev = test_hex64("rev-large-cp") catch { e => fail e }
+
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "ea00000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 300,
+        kid: "k-p1",
+    }, p1_priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let _ = verify_ready_step(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", "ea00000000000002", now, 1, 0, "", rev.clone(), "large-auth-read") catch { e => fail e }
+
+    // 20 settled ops -> checkpoint JSON exceeds the old 8192-byte bind_json_params stack buffer
+    for i in 0..20 {
+        let op_id = "3000000000000000000000000000000"
+        std.text.push_u64(mut op_id, i)
+        let np = "eb000000000000"
+        std.text.push_u64(mut np, i)
+        let t_req = "req-large-"
+        std.text.push_u64(mut t_req, i)
+        let t_rcpt = "rcpt-large-"
+        std.text.push_u64(mut t_rcpt, i)
+        let _ = run_settled_op(
+            coord,
+            p1_hash,
+            p1_priv,
+            "k-p1",
+            op_id,
+            np,
+            rev,
+            test_hex64(t_req) catch { e => fail e },
+            test_hex64(t_rcpt) catch { e => fail e },
+            now,
+        ) catch { e => fail e }
+    }
+
+    let c = mesh_compact(coord, now + 10, 0) catch { e => fail e }
+    assert c.retained_events == 0
+    let rehydrated = mesh_wake(coord.db) catch { e => fail e }
+    assert rehydrated.receipts.len() == 20 && rehydrated.seq == c.checkpoint_seq
+
+    // Incompatible checkpoint on empty compacted event table -> fail closed
+    sqlite_exec(coord.db, "INSERT OR REPLACE INTO mesh_checkpoints (id, layout_version, seq, payload) VALUES (1, 999, 62, '{}')", "[]") catch { e => fail e }
+    assert wake_err(coord.db) == "incompatible checkpoint after compaction"
+    mesh_close(coord)
+
+    // Incompatible checkpoint on compacted DB with retained tail starting at seq > 1 -> mesh event gap
+    let (_, coord2, p2h, p2priv, _, _) = test_mesh_fixture() catch { e => fail e }
+    let _ = mesh_dispatch_raw(coord2, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord2.resource_hash.clone(),
+        principal_hash: p2h.clone(),
+        nonce: "ec00000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 300,
+        kid: "k-p1",
+    }, p2priv.clone()) catch { e => fail e }, now) catch { e => fail e }
+    let _ = verify_ready_step(coord2, p2h.clone(), p2priv.clone(), "k-p1", "ec00000000000002", now, 1, 0, "", rev.clone(), "gap-auth-read") catch { e => fail e }
+    let _ = run_settled_op(
+        coord2, p2h, p2priv, "k-p1",
+        "40000000000000000000000000000001",
+        "ed0000000000001",
+        rev,
+        test_hex64("req-gap-1") catch { e => fail e },
+        test_hex64("rcpt-gap-1") catch { e => fail e },
+        now,
+    ) catch { e => fail e }
+    let c2 = mesh_compact(coord2, now + 10, 2) catch { e => fail e }
+    assert c2.pruned_events > 0 && c2.retained_events == 2
+    sqlite_exec(coord2.db, "INSERT OR REPLACE INTO mesh_checkpoints (id, layout_version, seq, payload) VALUES (1, 999, 5, '{}')", "[]") catch { e => fail e }
+    assert wake_err(coord2.db) == "mesh event gap"
+    mesh_close(coord2)
+  }
+}

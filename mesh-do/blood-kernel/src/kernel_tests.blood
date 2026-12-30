@@ -1,0 +1,240 @@
+namespace blood_mesh_kernel
+
+priv fn h64_a() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+priv fn h64_b() -> str {
+    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+}
+
+priv fn h32() -> str {
+    "0123456789abcdef0123456789abcdef"
+}
+
+priv fn valid_wake_json(ttl: i64) -> str {
+    let exp = 1_700_000_000 + ttl
+    "{\"version\":1,\"kind\":\"wake\",\"resource_hash\":\"${h64_a()}\",\"principal_hash\":\"${h64_b()}\",\"session_id\":\"${h32()}\",\"op_id\":\"\",\"wake_id\":\"\",\"nonce\":\"${h32()}\",\"issued_at\":1700000000,\"expires_at\":$exp,\"expected_epoch\":2,\"lease_ttl_s\":0,\"deadline_s\":0,\"checkpoint_seq\":0,\"checkpoint_digest\":\"\",\"read_proof_digest\":\"\",\"provider_class\":\"\",\"provider_receipt_digest\":\"\",\"reconnect_attempt\":0,\"worker_present\":false,\"launcher_present\":true,\"wake_http_status\":0,\"wake_delivered\":false,\"wake_retry_after_s\":-1,\"revision_digest\":\"\",\"request_digest\":\"\",\"receipt_digest\":\"\",\"outcome\":\"\",\"kid\":\"k1\",\"sig_b64url\":\"\"}"
+}
+
+priv fn valid_compact_json(kind: str, ttl: i64) -> str {
+    let exp = 1000 + ttl
+    "{\"version\":1,\"kind\":\"$kind\",\"resource_hash\":\"${h64_a()}\",\"principal_hash\":\"${h64_b()}\",\"issued_at\":1000,\"expires_at\":$exp,\"worker_present\":true,\"launcher_present\":true}"
+}
+
+test "bm_root returns keep-alive magic" {
+    assert bm_root() == 0x424d_4b31
+}
+
+test "bm_validate_opaque accepts valid compact and full envelopes" {
+    let full = valid_wake_json(120)
+    assert bm_validate_opaque(std.bytes.of_str(full)) == 0
+
+    let compact_wake = valid_compact_json("wake", 120)
+    assert bm_validate_opaque(std.bytes.of_str(compact_wake)) == 0
+
+    let compact_fb = valid_compact_json("wake_feedback", 120)
+    assert bm_validate_opaque(std.bytes.of_str(compact_fb)) == 0
+
+    let compact_recon = valid_compact_json("reconnect", 120)
+    assert bm_validate_opaque(std.bytes.of_str(compact_recon)) == 0
+
+    let compact_restart = valid_compact_json("provider_restart_ack", 120)
+    assert bm_validate_opaque(std.bytes.of_str(compact_restart)) == 0
+
+    let claim = valid_compact_json("claim", 300)
+    assert bm_validate_opaque(std.bytes.of_str(claim)) == 0
+
+    let ready = valid_compact_json("verify_readiness", 300)
+    assert bm_validate_opaque(std.bytes.of_str(ready)) == 0
+}
+
+test "bm_validate_opaque rejects empty and over-4096 envelopes with code 1" {
+    let empty: Vec<u8> = []
+    assert bm_validate_opaque(empty) == 1
+
+    let sp: u8 = ' '
+    let over = Vec.filled(4097, sp)
+    assert bm_validate_opaque(over) == 1
+
+    let base = valid_compact_json("claim", 60)
+    let pad_len = 4096 - base.len()
+    let padded = std.bytes.Bytes.with_capacity(4096)
+    padded.push_str(base)
+    for _i in 0..pad_len {
+        padded.push_byte(' ')
+    }
+    assert padded.len() == 4096
+    assert bm_validate_opaque(padded.view_of()) == 0
+}
+
+test "bm_validate_opaque rejects control chars and bidi/bom with code 2" {
+    let with_nl = "${valid_compact_json("wake", 60)}\n"
+    assert bm_validate_opaque(std.bytes.of_str(with_nl)) == 2
+
+    let with_tab = "\t${valid_compact_json("wake", 60)}"
+    assert bm_validate_opaque(std.bytes.of_str(with_tab)) == 2
+
+    let with_del = std.bytes.Bytes.new()
+    with_del.push_str(valid_compact_json("wake", 60))
+    with_del.push_byte(127)
+    assert bm_validate_opaque(with_del.view_of()) == 2
+
+    // U+200E (E2 80 8E)
+    let bidi_lrm = std.bytes.Bytes.new()
+    bidi_lrm.push_str(valid_compact_json("wake", 60))
+    bidi_lrm.push_byte(0xE2)
+    bidi_lrm.push_byte(0x80)
+    bidi_lrm.push_byte(0x8E)
+    assert bm_validate_opaque(bidi_lrm.view_of()) == 2
+
+    // U+202E (E2 80 AE)
+    let bidi_rlo = std.bytes.Bytes.new()
+    bidi_rlo.push_str(valid_compact_json("wake", 60))
+    bidi_rlo.push_byte(0xE2)
+    bidi_rlo.push_byte(0x80)
+    bidi_rlo.push_byte(0xAE)
+    assert bm_validate_opaque(bidi_rlo.view_of()) == 2
+
+    // U+2066 (E2 81 A6)
+    let bidi_lri = std.bytes.Bytes.new()
+    bidi_lri.push_str(valid_compact_json("wake", 60))
+    bidi_lri.push_byte(0xE2)
+    bidi_lri.push_byte(0x81)
+    bidi_lri.push_byte(0xA6)
+    assert bm_validate_opaque(bidi_lri.view_of()) == 2
+
+    // U+FEFF BOM (EF BB BF)
+    let bom = std.bytes.Bytes.new()
+    bom.push_byte(0xEF)
+    bom.push_byte(0xBB)
+    bom.push_byte(0xBF)
+    bom.push_str(valid_compact_json("wake", 60))
+    assert bm_validate_opaque(bom.view_of()) == 2
+}
+
+test "bm_validate_opaque rejects forbidden markers case-insensitively with code 3" {
+    let markers: Vec<str> = [
+        "Bearer xyz",
+        "-----BEGIN PRIVATE KEY-----",
+        "api_key=1",
+        "API-KEY=1",
+        "my_password",
+        "SECRET_VALUE",
+        "client_secret",
+        "refresh_token",
+        "access_token",
+        "anchor_sha256",
+        "blob_grant",
+        "http://example.invalid",
+        "HTTPS://example.invalid",
+        "file:///etc/passwd",
+        "../secret",
+        "/HOME/user",
+        "/etc/shadow",
+        "/workspace/repo",
+        "baseline/x",
+        "research/y",
+        "SeAlEd",
+    ]
+    for m in markers {
+        let env = "{\"version\":1,\"kind\":\"wake\",\"resource_hash\":\"${h64_a()}\",\"principal_hash\":\"${h64_b()}\",\"issued_at\":1000,\"expires_at\":1060,\"worker_present\":false,\"launcher_present\":true,\"kid\":\"$m\"}"
+        assert bm_validate_opaque(std.bytes.of_str(env)) == 3
+    }
+}
+
+test "bm_validate_opaque rejects heartbeat kind with code 4" {
+    let hb1 = "{\"kind\":\"heartbeat\"}"
+    assert bm_validate_opaque(std.bytes.of_str(hb1)) == 4
+
+    let hb2 = "{\"kind\" : \"heartbeat\", \"version\": 1}"
+    assert bm_validate_opaque(std.bytes.of_str(hb2)) == 4
+
+    let hb3 = valid_compact_json("heartbeat", 60)
+    assert bm_validate_opaque(std.bytes.of_str(hb3)) == 4
+}
+
+test "bm_validate_opaque rejects malformed JSON, bad TTL, bad fields with code 5" {
+    // Malformed JSON
+    assert bm_validate_opaque(std.bytes.of_str("{")) == 5
+    assert bm_validate_opaque(std.bytes.of_str("[]")) == 5
+    assert bm_validate_opaque(std.bytes.of_str("{\"version\":1}{}")) == 5
+
+    // Invalid UTF-8
+    let bad_utf8: Vec<u8> = ['{', 0xFF, '}']
+    assert bm_validate_opaque(bad_utf8) == 5
+
+    // TTL > 120 for short-TTL kinds
+    assert bm_validate_opaque(std.bytes.of_str(valid_compact_json("wake", 121))) == 5
+    assert bm_validate_opaque(std.bytes.of_str(valid_compact_json("wake_feedback", 121))) == 5
+    assert bm_validate_opaque(std.bytes.of_str(valid_compact_json("reconnect", 121))) == 5
+    assert bm_validate_opaque(std.bytes.of_str(valid_compact_json("provider_restart_ack", 121))) == 5
+
+    // TTL > 300 for other kinds
+    assert bm_validate_opaque(std.bytes.of_str(valid_compact_json("claim", 301))) == 5
+
+    // expires_at <= issued_at
+    assert bm_validate_opaque(std.bytes.of_str(valid_compact_json("claim", 0))) == 5
+    assert bm_validate_opaque(std.bytes.of_str(valid_compact_json("claim", -1))) == 5
+
+    // Missing required fields
+    let no_presence = "{\"version\":1,\"kind\":\"wake\",\"resource_hash\":\"${h64_a()}\",\"principal_hash\":\"${h64_b()}\",\"issued_at\":1000,\"expires_at\":1060}"
+    assert bm_validate_opaque(std.bytes.of_str(no_presence)) == 5
+
+    // Wrong version
+    let bad_ver = "{\"version\":2,\"kind\":\"wake\",\"resource_hash\":\"${h64_a()}\",\"principal_hash\":\"${h64_b()}\",\"issued_at\":1000,\"expires_at\":1060,\"worker_present\":true,\"launcher_present\":true}"
+    assert bm_validate_opaque(std.bytes.of_str(bad_ver)) == 5
+
+    // Bad hex hash (uppercase)
+    let bad_hex = "{\"version\":1,\"kind\":\"wake\",\"resource_hash\":\"A123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"principal_hash\":\"${h64_b()}\",\"issued_at\":1000,\"expires_at\":1060,\"worker_present\":true,\"launcher_present\":true}"
+    assert bm_validate_opaque(std.bytes.of_str(bad_hex)) == 5
+
+    // Unknown key
+    let unknown_key = "{\"version\":1,\"kind\":\"wake\",\"resource_hash\":\"${h64_a()}\",\"principal_hash\":\"${h64_b()}\",\"issued_at\":1000,\"expires_at\":1060,\"worker_present\":true,\"launcher_present\":true,\"text\":\"nope\"}"
+    assert bm_validate_opaque(std.bytes.of_str(unknown_key)) == 5
+
+    // Float integer field
+    let float_retry = "{\"version\":1,\"kind\":\"wake\",\"resource_hash\":\"${h64_a()}\",\"principal_hash\":\"${h64_b()}\",\"issued_at\":1000,\"expires_at\":1060,\"worker_present\":true,\"launcher_present\":true,\"wake_retry_after_s\":0.5}"
+    assert bm_validate_opaque(std.bytes.of_str(float_retry)) == 5
+}
+
+test "bm_wake_reserve enforces 5 attempts, 120s window, 15s cooldown, and stopped" {
+    // Fresh reserve
+    assert bm_wake_reserve(1000, 0, 0, 0, 0) == 0
+    // Stopped overrides everything
+    assert bm_wake_reserve(1000, 0, 0, 0, 1) == -1
+    // Cooldown wait
+    assert bm_wake_reserve(1005, 1, 1120, 1015, 0) == 10
+    assert bm_wake_reserve(1015, 1, 1120, 1015, 0) == 0
+    // 5 attempts exhausted
+    assert bm_wake_reserve(1090, 5, 1120, 1075, 0) == -2
+    // 120s window exhausted
+    assert bm_wake_reserve(1120, 2, 1120, 1030, 0) == -2
+    assert bm_wake_reserve(1121, 1, 1120, 1015, 0) == -2
+}
+
+test "bm_wake_feedback_wait handles delivered, 429 retry_after + jitter, and stop" {
+    // Delivered returns 0 (caller keeps attempts)
+    assert bm_wake_feedback_wait(1000, 200, 1, -1, 3, 1015, 99) == 0
+    // 429 with retry_after=20, attempts=0 (cap=1, 0%2=0 -> 15+0=15 < 20) -> 1020
+    assert bm_wake_feedback_wait(1000, 429, 0, 20, 0, 1015, 0) == 1020
+    // 429 with retry_after=5, attempts=5 (cap=30, 30%31=30 -> 15+30=45) -> 1045
+    assert bm_wake_feedback_wait(1000, 429, 0, 5, 5, 1015, 30) == 1045
+    // 200 delivered=0, retry_after=10, attempts=3 (cap=8, 7%9=7 -> 15+7=22) -> 1022
+    assert bm_wake_feedback_wait(1000, 200, 0, 10, 3, 1015, 7) == 1022
+    // Existing next_at preserved if larger
+    assert bm_wake_feedback_wait(1000, 429, 0, 5, 0, 1099, 0) == 1099
+    // Null/invalid hints or bad HTTP status -> -1 immediate stop
+    assert bm_wake_feedback_wait(1000, 429, 0, -1, 1, 1015, 0) == -1
+    assert bm_wake_feedback_wait(1000, 429, 0, 0, 1, 1015, 0) == -1
+    assert bm_wake_feedback_wait(1000, 429, 0, 121, 1, 1015, 0) == -1
+    assert bm_wake_feedback_wait(1000, 200, 0, -1, 1, 1015, 0) == -1
+    assert bm_wake_feedback_wait(1000, 500, 0, 10, 1, 1015, 0) == -1
+}
+
+test "bm_wake_ready_reset_next_at preserves host cooldown across generations" {
+    assert bm_wake_ready_reset_next_at(1000, 0, 0) == 0
+    assert bm_wake_ready_reset_next_at(1005, 1000, 0) == 1015
+    assert bm_wake_ready_reset_next_at(1005, 1000, 1040) == 1040
+    assert bm_wake_ready_reset_next_at(1005, 1000, 1010) == 1015
+}

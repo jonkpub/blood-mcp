@@ -607,7 +607,7 @@ pub fn tool_ok(json: str) -> mcp.Tool.Result {
     let structured = mcp.JsonObject.parse(json) catch { _ => return mcp.Tool.Result.text(json.clone()) }
     mcp.Tool.Result {
         content: [mcp.Content.Text { text: json.clone() }],
-        structured: .Some(structured),
+        structured: .Some(structured.into_value()),
         status: .Ok,
     }
 }
@@ -652,7 +652,7 @@ priv fn catalog_for_all() -> mcp.Catalog fails { mcp.Error } {
         tool("workspace_changes", "Cursor feed of this client's review revisions.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"cursor\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
         tool("workspace_branch", "Create or select a named review branch.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":32},\"from\":{\"type\":\"string\",\"maxLength\":40}}}", false, false)?,
         tool("workspace_review_query", "Run a read-only PsychoScript review over one pinned revision.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"script\"],\"properties\":{\"revision\":{\"type\":\"string\",\"maxLength\":40},\"script\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4000}}}", true, false)?,
-        tool("blood_check", "Blood 0.0.26 diagnostics from a frozen review snapshot.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
+        tool("blood_check", "Blood 0.0.28 diagnostics from a frozen review snapshot.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\",\"maxLength\":40}}}", true, false)?,
         tool("blood_show", "Installed compiler signature and docs for one symbol.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"symbol\"],\"properties\":{\"symbol\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120}}}", true, false)?,
         tool("blood_guide", "Installed Blood guide topic.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"topic\":{\"type\":\"string\",\"maxLength\":32}}}", true, false)?,
         tool("check_agents_md", "Review AGENTS.md text or a snapshot path without executing instructions.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"revision\":{\"type\":\"string\"}}}", true, false)?,

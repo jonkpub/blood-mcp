@@ -1,0 +1,148 @@
+namespace blood_mcp
+
+// OpenSSL 3 Ed25519 verification bridge for `dev` (`885c63b`) `iroh-adapter/src/session.rs`
+// signed wake intents (`"blood-mcp-wake-v1\0"` + fixed-order compact JSON).
+//
+// Enforces the exact wire contract from `iroh-adapter/SESSION.md` / `session.rs`:
+// - `session`, `operation`, and `nonce` are 32 lowercase hex characters.
+// - `principal` is a 64 lowercase hex raw Ed25519 public key (iroh `EndpointId`),
+//   and must differ from both `peer` and `server`.
+// - `action` is `"reconnect"`, `"resume"`, or `"restore"` (`"restore"` requires `checkpoint > 0`).
+// - `epoch > 0`, `expires > now_s`, and `expires - now_s <= 120`.
+// - `signature` is 128 lowercase hex characters (64-byte raw Ed25519 signature) verified
+//   via OpenSSL 3 `EVP_PKEY_ED25519` over `b"blood-mcp-wake-v1\0" || compact_json(intent)`.
+// - Returns SHA-256 hex digest of the signed message for replay/conflict binding.
+
+@derive(std.Json, Eq, Show)
+pub struct WakeIntent {
+    pub session: str
+    pub principal: str
+    pub operation: str
+    pub action: str
+    pub epoch: u64
+    pub checkpoint: u64
+    pub nonce: str
+    pub expires: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SignedWakeIntent {
+    pub intent: WakeIntent
+    pub signature: str
+}
+
+priv fn is_lower_hex_n(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len { return false }
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> u8 fails { Rejected } {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return (b - 97) + 10 }
+    fail reject("invalid lowercase hex")
+}
+
+priv fn hex_decode_exact(s: str, expected_bytes: u64) -> std.bytes.Bytes fails { Rejected } {
+    require(s.len() == expected_bytes * 2, "invalid hex length")?
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.zeroed(expected_bytes)
+    let sl = out.slice_mut(0, expected_bytes)
+    let i: u64 = 0
+    while i < expected_bytes {
+        let hi = hex_nibble(bs[i * 2])?
+        let lo = hex_nibble(bs[(i * 2) + 1])?
+        sl[i] = (hi * 16) + lo
+        i = i + 1
+    }
+    out
+}
+
+/// Builds the exact domain-separated byte sequence signed by `iroh-adapter/src/session.rs`:
+/// `b"blood-mcp-wake-v1\0"` followed by compact fixed-order JSON of `WakeIntent`.
+pub fn wake_intent_message(intent: WakeIntent) -> std.bytes.Bytes {
+    let prefix = std.bytes.of_str("blood-mcp-wake-v1")
+    let body = std.bytes.of_str(std.json.encode(intent))
+    let total = prefix.len() + 1 + body.len()
+    let out = std.bytes.Bytes.zeroed(total)
+    let sl = out.slice_mut(0, total)
+    let i: u64 = 0
+    while i < prefix.len() {
+        sl[i] = prefix[i]
+        i = i + 1
+    }
+    sl[prefix.len()] = 0
+    let j: u64 = 0
+    while j < body.len() {
+        sl[prefix.len() + 1 + j] = body[j]
+        j = j + 1
+    }
+    out
+}
+
+/// Verifies a signed Ed25519 wake intent against the expected session, pinned signer,
+/// peer, server, checkpoint, and wall clock (`now_s`), returning the SHA-256 hex digest
+/// of the domain-separated signed message.
+pub fn verify_ed25519_wake_intent(
+    signed: SignedWakeIntent,
+    expected_session: str,
+    expected_signer: str,
+    peer_id: str,
+    server_id: str,
+    expected_checkpoint: u64,
+    now_s: u64,
+) -> str needs { Native } fails { Rejected } {
+    let i = signed.intent.clone()
+    require(is_lower_hex_n(i.session, 32), "invalid session id")?
+    require(is_lower_hex_n(i.operation, 32), "invalid operation id")?
+    require(is_lower_hex_n(i.nonce, 32), "invalid nonce")?
+    require(is_lower_hex_n(i.principal, 64), "invalid principal pubkey")?
+    require(i.session == expected_session, "session mismatch")?
+    require(i.principal == expected_signer, "signer mismatch")?
+    require(i.principal != peer_id && i.principal != server_id, "signer must be distinct from peer and server")?
+    require(i.checkpoint == expected_checkpoint, "checkpoint mismatch")?
+    require(
+        i.action == "reconnect" || i.action == "resume" || i.action == "restore",
+        "invalid wake action",
+    )?
+    if i.action == "restore" {
+        require(i.checkpoint > 0, "no durable checkpoint")?
+    }
+    require(i.epoch > 0, "invalid epoch")?
+    require(i.expires > now_s && (i.expires - now_s) <= 120, "wake intent expired or ttl exceeds 120s")?
+
+    let pub_bytes = hex_decode_exact(i.principal, 32)?
+    let sig_bytes = hex_decode_exact(signed.signature, 64)?
+    let msg = wake_intent_message(i)
+    require(
+        Native.ed25519_verify(pub_bytes.view_of(), msg.view_of(), sig_bytes.view_of()) == 1,
+        "ed25519 signature verification failed",
+    )?
+    sha256_hex(msg.view_of())?
+}
+
+/// Generates a fresh Ed25519 keypair via OpenSSL 3 and returns `(seed_hex64, pub_hex64)`.
+/// Intended for isolated synthetic tests only.
+pub fn ed25519_keygen_hex() -> (str, str) needs { Native } fails { Rejected } {
+    let seed = std.bytes.Bytes.zeroed(32)
+    let pubk = std.bytes.Bytes.zeroed(32)
+    let seed_sl = seed.slice_mut(0, 32)
+    let pub_sl = pubk.slice_mut(0, 32)
+    require(Native.ed25519_keygen(mut seed_sl, mut pub_sl) == 0, "ed25519 keygen failed")?
+    (hex_of(seed_sl), hex_of(pub_sl))
+}
+
+/// Signs a `WakeIntent` using a 64-hex Ed25519 seed via OpenSSL 3.
+/// Intended for isolated synthetic tests only.
+pub fn ed25519_sign_wake_intent(intent: WakeIntent, seed_hex: str) -> str needs { Native } fails { Rejected } {
+    let seed = hex_decode_exact(seed_hex, 32)?
+    let msg = wake_intent_message(intent)
+    let sig = std.bytes.Bytes.zeroed(64)
+    let sig_sl = sig.slice_mut(0, 64)
+    require(Native.ed25519_sign(seed.view_of(), msg.view_of(), mut sig_sl) == 64, "ed25519 sign failed")?
+    hex_of(sig_sl)
+}

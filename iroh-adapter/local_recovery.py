@@ -166,7 +166,7 @@ class Launcher:
                         or any(accepted[k] != journal[k] for k in
                                ("session", "signer", "server", "peer", "mode", "checkpoint"))):
                     return "denied"
-                attest(self.observer, accepted, intent, observed, private)
+                attest(self.observer, accepted, intent, observed, private, raw)
                 if not self.alive() or time.time() >= intent["expires"]:
                     return "unavailable"
             # Owner-only routing hint. Never publish the address on the control pipe.

@@ -184,8 +184,6 @@ pub fn write_audit_head(state: str, seq: u64, mac: str) needs { std.sys.Fs, Nati
 pub fn audit_verify(store: Store, path: str) -> str needs { std.sys.Fs, Native } fails { Rejected } {
     let prev = "0"
     let n: u64 = 0
-    let last_seq: u64 = 0
-    let last_mac = "0"
     let rotated = path.clone()
     rotated.push(".1")
     let rotated_present = std.sys.Fs.lstat(rotated.clone()) catch { _ => {

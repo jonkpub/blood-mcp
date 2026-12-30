@@ -15,14 +15,31 @@ time, nonce, session and transition-specific fences. State changes and successfu
 request nonces commit together. Replay restores a compatible checkpoint and
 contiguous events. The database is trusted, with no tamper-proof log or migration
 from earlier prototypes. The mailbox retains at most 64 operations including
-settled ones. Event history, native SQL result size and storage retention still
-need operational limits and compaction before sustained use.
+settled ones. `mesh_compact` atomically checkpoints state (bounded by
+`MESH_MAX_CHECKPOINT_BYTES` = 200 KB), prunes expired nonces, and deletes
+`mesh_events` rows at or below `seq - keep_tail` while preserving SQLite
+`AUTOINCREMENT` monotonicity and `mesh_settled_ops` uniqueness. `mesh_wake`
+replays events in bounded pages (`MESH_WAKE_PAGE_LIMIT` = 32) and fails
+closed on incompatible checkpoints once compaction has pruned earlier rows.
+Compaction is disabled on observation-bound fixtures. The database remains
+trusted local state with no tamper-proof log or cross-version migration.
 
 A signed holder request alone cannot make the session ready. Raw requests
-fail closed. The optional launcher gate checks an independently pinned RS256
-countersignature. Its local fixture limits use of the reducer to a small
-lifecycle subset. The coordinator delegates verification of the Ed25519
-intent and Iroh read to the launcher and transport.
+fail closed. The optional launcher gate checks both the owner's Ed25519
+`wake.json` intent (via OpenSSL 3 `EVP_PKEY_ED25519`) and an independently
+pinned RS256 countersignature. Its local fixture limits use of the reducer
+to a small lifecycle subset. The coordinator delegates the Iroh read itself
+to the launcher and transport.
+
+For `terminated` or `unavailable` sessions, wake pings fail closed with
+`provider_restart_required`. The owner CLI provides `./blood-mcp staging-verify STATE [SOURCE_DIR]`
+and `./blood-mcp provider-restart STATE SPEC_JSON [--container IMAGE NAME]`
+(supporting `local_supervisor` and `container_runtime` restarts from a
+one-shot `0600` permit, with optional RS256-signed `provider_restart_ack`
+output via `--ack-key`, `--principal`, `--resource-hash`, `--kid`, and
+`--epoch`). Separately, MCP `blood_test` / `blood_build` execution remains
+disabled by default and fails closed unless `BLOOD_MCP_OCI_SANDBOX=1`, a valid
+`BLOOD_MCP_OCI_IMAGE`, and a passing Docker preflight are configured.
 
 Pending effects are recovery metadata. Reconcile the live lease, owner,
 epoch, cancellation and deadline before execution. A persisted signed receipt
@@ -45,18 +62,25 @@ executor can reconcile its idempotency key. Do not automatically reissue it.
   Opaque metadata can still correlate sessions. Never put content in IDs.
   Project transfers remain on authenticated Iroh.
 
-The separate TypeScript Durable Object prototype implements **only** wake
-budgeting and feedback. It requires a named resource, fixed session, epoch
-and explicit registry. It fails closed after its budget expires, with no
-remote reset. Its RPC returns retry hints in seconds, with null meaning stop.
-It always reports ready=false. Public fetch returns 404 and preview URLs,
-workers.dev and observability are disabled. The local parity fixture checks a subset of signed wake and feedback messages.
-No shared database, WebSocket hibernation, alarm delivery, Artery
-integration or managed compute restart has been validated.
+`mesh-do/src/index.ts` (`BloodMeshWakeDO`) remains the local TypeScript
+Durable Object prototype implementing **only** wake budgeting and feedback
+(public `fetch` returns 404). Alongside it, `mesh-do/blood-kernel/` provides a
+freestanding **Blood 0.0.28** WASM DO kernel (`caps: []`, `test_caps: []`,
+0 host imports) that enforces opaque-metadata filtering and wake-budget
+transitions (`bm_*` exports), and `mesh-do/src/staging.ts`
+(`BloodMeshWakeStagingDO`, configured by `mesh-do/wrangler.staging.jsonc`
+with SQLite DO storage, `workers_dev: false`, `preview_urls: false`, and
+observability disabled) implements the isolated metadata-only staging
+Worker/DO (`GET /healthz`, `POST /mesh/<RESOURCE_HASH>/dispatch`, optional
+`cf-access-aud` gate, `ready: false`). Both require a named resource, fixed
+session, epoch and explicit registry, fail closed after budget expiry with no
+remote reset, and never proxy MCP payloads or credentials. No shared database,
+WebSocket hibernation, alarm delivery, Artery integration or managed compute
+restart has been validated.
 
 ## Local checks
 
-Use Blood 0.0.26 with the native build prerequisites and Node 24. Run from
+Use Blood 0.0.28 with the native build prerequisites and Node 24. Run from
 the repository root with a disposable private temporary directory for
 synthetic keys and databases. Discard the directory after the test.
 
