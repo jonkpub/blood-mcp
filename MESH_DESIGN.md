@@ -19,10 +19,11 @@ settled ones. Event history, native SQL result size and storage retention still
 need operational limits and compaction before sustained use.
 
 A signed holder request alone cannot make the session ready. Raw requests
-fail closed. The optional launcher gate checks an independently pinned RS256
-countersignature. Its local fixture limits use of the reducer to a small
-lifecycle subset. The coordinator delegates verification of the Ed25519
-intent and Iroh read to the launcher and transport.
+fail closed. The optional launcher gate checks both the owner's Ed25519
+`wake.json` intent (via OpenSSL 3 `EVP_PKEY_ED25519`) and an independently
+pinned RS256 countersignature. Its local fixture limits use of the reducer
+to a small lifecycle subset. The coordinator delegates the Iroh read itself
+to the launcher and transport.
 
 Pending effects are recovery metadata. Reconcile the live lease, owner,
 epoch, cancellation and deadline before execution. A persisted signed receipt

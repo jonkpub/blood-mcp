@@ -53,17 +53,21 @@ class Fixture:
         raise AssertionError("accepted untrusted transition")
 
     def prepare(self, epoch):
-        i = json.loads(Path("wake.json").read_text())["intent"]
+        wake_bytes = Path("wake.json").read_bytes()
+        i = json.loads(wake_bytes)["intent"]
         op = dict(op_id=i["operation"], wake_id=i["nonce"])
         now = int(time.time())
         if epoch == 2:
             # Repeat the previous valid request and countersignature while fresh.
             prefix = f"blood-mesh-observed-v1|{self.pin['server']}|{self.pin['owner']}|".encode()
             sig = self.directory / "observation.sig"
+            wake_path = self.directory / "wake.json"
             sig.write_text(sign(self.observer, prefix + canonical(self.previous)))
+            wake_path.write_bytes(self.previous_wake)
             assert now < self.previous["expires_at"]
             self.submit(self.previous, reject=True)
             sig.unlink()
+            wake_path.unlink()
             asleep = self.submit(envelope(self.pin, "hibernate", 1, nonce(), now))
             assert not asleep["ready"]
         request = envelope(self.pin, "claim" if epoch == 1 else "reconnect", epoch - 1,
@@ -80,14 +84,17 @@ class Fixture:
                          read_proof_digest=self.pin["content_digest"], **op)
         self.submit(ready, reject=True)
         if epoch == 1:
-            self.negatives(ready)
+            self.negatives(ready, wake_bytes)
         self.submit(ready, reject=True)
         self.previous = ready
+        self.previous_wake = wake_bytes
 
-    def negatives(self, ready):
+    def negatives(self, ready, wake_bytes):
         pin = self.pin
         signature = self.directory / "observation.sig"
+        wake_path = self.directory / "wake.json"
         prefix = f"blood-mesh-observed-v1|{pin['server']}|{pin['owner']}|".encode()
+        wake_path.write_bytes(wake_bytes)
         signature.write_text(sign(self.holder, prefix + canonical(ready)))
         self.submit(ready, reject=True)
         for changes in [dict(op_id=nonce()), dict(nonce=nonce()), dict(session_id=nonce()),
@@ -99,6 +106,30 @@ class Fixture:
             signature.write_text(sign(self.observer, prefix + canonical(changed)))
             self.submit(changed, reject=True)
         signature.write_text(sign(self.observer, prefix + canonical(ready)))
+        # Ed25519 wake-intent denials with valid holder & observer RS256 signatures.
+        wake_path.unlink()
+        self.submit(ready, reject=True)
+        parsed_wake = json.loads(wake_bytes)
+        last = parsed_wake["signature"][-1]
+        bad_sig = parsed_wake["signature"][:-1] + ("0" if last != "0" else "1")
+        write(wake_path, dict(parsed_wake, signature=bad_sig))
+        self.submit(ready, reject=True)
+        for wchanges in [dict(action="resume"), dict(epoch=9), dict(checkpoint=8), dict(operation=nonce())]:
+            tampered_intent = dict(parsed_wake["intent"], **wchanges)
+            write(wake_path, dict(parsed_wake, intent=tampered_intent))
+            self.submit(ready, reject=True)
+        wrong_ed = self.directory.parent / "wrong_wake.pem"
+        wrong_sig_file = self.directory.parent / "wrong_wake.sig"
+        wrong_msg_file = self.directory.parent / "wrong_wake.msg"
+        run("openssl", "genpkey", "-algorithm", "ED25519", "-out", wrong_ed)
+        wrong_msg_file.write_bytes(b"blood-mcp-wake-v1\0" + json.dumps(parsed_wake["intent"], separators=(",", ":")).encode())
+        run("openssl", "pkeyutl", "-sign", "-inkey", wrong_ed, "-rawin", "-in", wrong_msg_file, "-out", wrong_sig_file)
+        write(wake_path, dict(parsed_wake, signature=wrong_sig_file.read_bytes().hex()))
+        self.submit(ready, reject=True)
+        wrong_ed.unlink()
+        wrong_sig_file.unlink()
+        wrong_msg_file.unlink()
+        wake_path.write_bytes(wake_bytes)
         # A valid pair must also fail at capacity. Let synthetic rows expire
         # before the subsequent real launch consumes this exact challenge.
         with sqlite3.connect(self.directory / "gate.sqlite") as db:
@@ -118,8 +149,9 @@ class Fixture:
         signature.write_text(sign(self.observer, prefix2 + canonical(ready)))
         self.submit(ready, reject=True)
         write(path, pin)
-        signature.unlink()
-        print("PASS distinct keys, holder forgery, binding, expiry, revocation and checkpoint denials")
+        signature.unlink(missing_ok=True)
+        wake_path.unlink(missing_ok=True)
+        print("PASS distinct keys, holder forgery, ed25519 wake intent, binding, expiry, revocation and checkpoint denials")
 
     def finish(self):
         with sqlite3.connect(self.directory / "gate.sqlite") as db:
@@ -129,6 +161,7 @@ class Fixture:
             assert all(e["checkpoint_seq"] == 7 and e["read_proof_digest"] == self.pin["content_digest"]
                        for e in events)
         assert not (self.directory / "observation.sig").exists()
+        assert not (self.directory / "wake.json").exists()
         print("PASS two signed local observations, no wrong-checkpoint or revoked read committed")
 
 

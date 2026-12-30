@@ -74,6 +74,26 @@ pub fn synthetic_mesh_step(dir: str, home: str) -> MeshStepResult needs { Native
         require(env.checkpoint_seq == pin.checkpoint && env.checkpoint_digest == sha256_hex(std.bytes.of_str(checkpoint))?, "wrong checkpoint")?
         if env.kind == "verify_readiness" {
             require(env.read_proof_digest == pin.content_digest && env.revision_digest == pin.revision_digest, "wrong read")?
+            let wake_raw = gate_text(dir, "wake.json")?
+            let signed_wake = std.json.decode<SignedWakeIntent>(wake_raw) catch { _ => fail reject("invalid wake intent") }
+            let _ = verify_ed25519_wake_intent(
+                signed_wake.clone(),
+                pin.session.clone(),
+                pin.owner.clone(),
+                pin.peer.clone(),
+                pin.server.clone(),
+                pin.checkpoint,
+                now.to_u64(),
+            )?
+            require(signed_wake.intent.action == "reconnect", "unsupported wake action")?
+            require(signed_wake.intent.epoch == env.expected_epoch, "wake epoch mismatch")?
+            require(
+                signed_wake.intent.operation == env.op_id
+                    && signed_wake.intent.nonce == env.nonce
+                    && signed_wake.intent.nonce == env.wake_id,
+                "wake binding mismatch",
+            )?
+            require(signed_wake.intent.expires >= env.expires_at.to_u64(), "wake expires before request")?
             let sig = mesh_b64url_decode(gate_text(dir, "observation.sig")?)?
             let message = "blood-mesh-observed-v1|"
             message.push(pin.server.clone())
