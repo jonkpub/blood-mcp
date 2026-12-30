@@ -29,8 +29,7 @@ pub fn isolation_available() -> bool needs { std.sys.Process, std.sys.Fs } {
 }
 
 pub fn exec_enabled(store: Store) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let _ = store
-    false
+    oci_sandbox_enabled(store)
 }
 
 pub fn blood_exec(mut rt: Runtime, kind: str, args: ExecArgs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
@@ -40,13 +39,18 @@ pub fn blood_exec(mut rt: Runtime, kind: str, args: ExecArgs) -> str needs { std
         require(args.job.len() > 0, "invalid request")?
         return cancel_job(rt.store, args.job)?
     }
+    let image = std.sys.Env.var_non_empty("BLOOD_MCP_OCI_IMAGE") ?? ""
+    require(oci_image_ok(image), "execution sandbox unavailable")?
+    let bin = blood_bin()?
+    let blood_dir = parent_dir_of(bin)
+    require(oci_mount_path_ok(blood_dir), "execution sandbox unavailable")?
     let started = std.sys.Clock.now()
     let rev = resolve_revision(rt.store, rt.principal.identity.label, args.revision)?
     let files = visible_files(cached_snapshot(mut rt, rev)?, rt.principal, false)
     refuse_snapshot_links(files)?
     let work = materialize_snapshot(rt.store, rev, files)?
     let job = job_id(rt.store, rev, kind)?
-    record_job(rt.store, job.clone(), "running", rev.clone(), kind)?
+    record_job(rt.store, job, "running", rev, kind)?
     let blood_args = Vec.new<str>()
     blood_args.push("--json")
     if kind == "test" {
@@ -60,28 +64,23 @@ pub fn blood_exec(mut rt: Runtime, kind: str, args: ExecArgs) -> str needs { std
     } else if kind == "build" {
         blood_args.push("build")
         blood_args.push("-o")
-        blood_args.push(join_path(work, "out-native"))
+        blood_args.push("/tmp/out-native")
     } else {
         blood_args.push("build")
         blood_args.push("--target")
         blood_args.push("wasm32-wasip1")
         blood_args.push("-o")
-        blood_args.push(join_path(work, "out-wasm"))
+        blood_args.push("/tmp/out-wasm")
     }
-    let out = run_blood_in(work, blood_args, 12_000_000_000, true)?
+    let out = oci_run_blood(work, blood_dir, image, blood_args, 12_000_000_000)?
     let elapsed = (std.sys.Clock.now() - started) / 1_000_000
     if out.timed_out {
-        record_job(rt.store, job.clone(), "timeout", rev.clone(), kind)?
+        record_job(rt.store, job, "timeout", rev, kind)?
         fail reject_code("tool_timeout", "sandboxed job timed out")
     }
-    let artifact = if kind == "build" { join_path(work, "out-native") } else if kind == "wasm" { join_path(work, "out-wasm") } else { "" }
-    let digest = if artifact.len() > 0 {
-        let data = std.sys.Fs.read_regular_bounded_nofollow(artifact, 8_388_608) catch { _ => std.bytes.Bytes.new() }
-        if data.len() == 0 { "" } else { sha256_hex(data.view_of())? }
-    } else { "" }
     let status = if out.code == 0 { "completed" } else { "failed" }
-    record_job(rt.store, job.clone(), status, rev.clone(), kind)?
-    emit_event(rt.store, rt.principal.identity.label, "job", status, rev.clone())?
+    record_job(rt.store, job, status, rev, kind)?
+    emit_event(rt.store, rt.principal.identity.label, "job", status, rev)?
     let s = "{\"job\":"
     s.push(std.json.encode(job))
     s.push(",\"kind\":")
@@ -92,12 +91,27 @@ pub fn blood_exec(mut rt: Runtime, kind: str, args: ExecArgs) -> str needs { std
     s.push(std.json.encode(status))
     s.push(",\"elapsed_ms\":")
     std.text.push_u64(mut s, elapsed)
-    s.push(",\"artifact_sha256\":")
-    s.push(std.json.encode(digest))
+    s.push(",\"artifact_sha256\":\"\"")
     s.push(",\"output\":")
     s.push(std.json.encode(bound_output(out.stdout)))
-    s.push(",\"isolated\":true,\"network\":\"denied\"}")
+    s.push(",\"isolated\":true,\"sandbox\":\"oci\",\"network\":\"denied\"}")
     s
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let last: u64 = 0
+    let found = false
+    let i: u64 = 0
+    for b in std.bytes.of_str(path) {
+        if b == '/' {
+            last = i
+            found = true
+        }
+        i += 1
+    }
+    if !found { return "" }
+    if last == 0 { return "/" }
+    path[0..last].clone()
 }
 
 pub fn parity_report(mut rt: Runtime, revision: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
@@ -148,7 +162,7 @@ priv fn record_job(store: Store, job: str, status: str, rev: str, kind: str) nee
 
 priv fn cancel_job(store: Store, job: str) -> str needs { std.sys.Fs, Native } fails { Rejected } {
     require(is_hex64(job), "invalid request")?
-    record_job(store, job.clone(), "cancelled", "", "")?
+    record_job(store, job, "cancelled", "", "")?
     let s = "{\"job\":"
     s.push(std.json.encode(job))
     s.push(",\"status\":\"cancelled\"}")

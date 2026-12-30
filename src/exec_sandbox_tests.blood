@@ -1,0 +1,229 @@
+namespace blood_mcp
+
+priv fn dummy_oci_store() -> Store {
+    Store {
+        root: "/tmp/nonexistent-oci-store",
+        repo: "/tmp/nonexistent-oci-store/review.git",
+        home: "/tmp/nonexistent-oci-home",
+        main: "0000000000000000000000000000000000000000",
+        hmac_key: [],
+        project: demo_project(),
+    }
+}
+
+priv fn assert_docker_args_rejected(work_dir: str, blood_dir: str, image: str, args: Vec<str>) {
+    let rejected = try {
+        let _ = oci_docker_args(work_dir, blood_dir, image, args)?
+        false
+    } catch {
+        Rejected { .. } => true
+    }
+    assert rejected
+}
+
+test "oci_image_ok accepts pinned digest and tags and rejects unsafe refs" {
+    assert oci_image_ok("ghcr.io/blood-lang/blood:0.0.28")
+    assert oci_image_ok("ghcr.io/blood-lang/blood@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert oci_image_ok("localhost:5000/org/blood_runner:v0.0.28+build.1")
+
+    assert !oci_image_ok("")
+    assert !oci_image_ok("-privileged")
+    assert !oci_image_ok("--network=host")
+    assert !oci_image_ok("alpine latest")
+    assert !oci_image_ok("alpine\tlatest")
+    assert !oci_image_ok("alpine\nlatest")
+    assert !oci_image_ok("ghcr.io/../evil:latest")
+    assert !oci_image_ok("alpine;rm")
+    assert !oci_image_ok("alpine$(id)")
+    assert !oci_image_ok("alpine`id`")
+    assert !oci_image_ok("alpine|cat")
+    assert !oci_image_ok("alpine&bg")
+
+    let over = ""
+    for _i in 0..257 {
+        over.push("a")
+    }
+    assert !oci_image_ok(over)
+}
+
+test "oci_mount_path_ok validates strict absolute bind paths" {
+    assert oci_mount_path_ok("/var/lib/blood-mcp/work")
+    assert oci_mount_path_ok("/opt/blood-0.0.28")
+
+    assert !oci_mount_path_ok("")
+    assert !oci_mount_path_ok("relative/work")
+    assert !oci_mount_path_ok("./work")
+    assert !oci_mount_path_ok("/work/../etc")
+    assert !oci_mount_path_ok("/work/a:b")
+    assert !oci_mount_path_ok("/work/a,readonly=false")
+    assert !oci_mount_path_ok("/work/with space")
+    assert !oci_mount_path_ok("/work/with\nnewline")
+    assert !oci_mount_path_ok("/work/with\0nul")
+}
+
+test "oci_arg_ok allows safe blood subcommands and flags and rejects container escape flags" {
+    assert oci_arg_ok("test")
+    assert oci_arg_ok("build")
+    assert oci_arg_ok("check")
+    assert oci_arg_ok("--json")
+    assert oci_arg_ok("--all-reaching")
+    assert oci_arg_ok("-k")
+    assert oci_arg_ok("--target")
+    assert oci_arg_ok("-o")
+    assert oci_arg_ok("--list")
+    assert oci_arg_ok("--opt")
+    assert oci_arg_ok("--dev")
+    assert oci_arg_ok("--release")
+
+    assert !oci_arg_ok("")
+    assert !oci_arg_ok("run")
+    assert !oci_arg_ok("pkg")
+    assert !oci_arg_ok("--privileged")
+    assert !oci_arg_ok("--network")
+    assert !oci_arg_ok("--network=host")
+    assert !oci_arg_ok("--volume")
+    assert !oci_arg_ok("-v")
+    assert !oci_arg_ok("--pid")
+    assert !oci_arg_ok("--ipc")
+    assert !oci_arg_ok("--cap-add")
+    assert !oci_arg_ok("--security-opt")
+    assert !oci_arg_ok("--mount")
+}
+
+test "oci_docker_args emits hardened flags mounts tmpfs offline env and blood args verbatim" {
+    let img = "ghcr.io/blood-lang/blood@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let out = oci_docker_args(
+        "/var/lib/blood-mcp/work",
+        "/opt/blood-0.0.28",
+        img,
+        ["--json", "test", "--all-reaching", "-k", "hex_helpers"],
+    ) catch { _ => fail reject("unexpected reject") }
+
+    let expected: Vec<str> = [
+        "run",
+        "--rm",
+        "--init",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--pids-limit=64",
+        "--memory=512m",
+        "--cpus=1",
+        "--user=65534:65534",
+        "--tmpfs=/tmp:rw,nosuid,nodev,size=256m",
+        "--env=PATH=/blood:/usr/bin:/bin",
+        "--env=HOME=/tmp",
+        "--env=TMPDIR=/tmp",
+        "--env=BLOOD_DB=/tmp/blood-db",
+        "--env=BLOOD_OFFLINE=1",
+        "--workdir=/work",
+        "--mount=type=bind,src=/var/lib/blood-mcp/work,dst=/work,readonly",
+        "--mount=type=bind,src=/opt/blood-0.0.28,dst=/blood,readonly",
+        img,
+        "/blood/blood",
+        "--json",
+        "test",
+        "--all-reaching",
+        "-k",
+        "hex_helpers",
+    ]
+    assert out.len() == expected.len()
+    for i in 0..expected.len() {
+        assert out[i] == expected[i]
+    }
+}
+
+test "oci_docker_command clears host env and sets timeout" {
+    let cmd = oci_docker_command(
+        "/var/lib/blood-mcp/work",
+        "/opt/blood-0.0.28",
+        "ghcr.io/blood-lang/blood:0.0.28",
+        ["--json", "build", "--target", "wasm32-wasip1", "-o", "/tmp/out-wasm"],
+        12_000_000_000,
+    ) catch { _ => fail reject("unexpected reject") }
+    assert cmd.program == "/usr/bin/docker"
+    assert cmd.timeout_ns == 12_000_000_000
+    assert cmd.env == .Some(["PATH=/usr/bin:/bin"])
+}
+
+test "oci_docker_args rejects dangerous flags traversal and malformed values" {
+    let img = "ghcr.io/blood-lang/blood:0.0.28"
+    assert_docker_args_rejected("relative/work", "/opt/blood", img, ["check"])
+    assert_docker_args_rejected("/work", "/opt/../blood", img, ["check"])
+    assert_docker_args_rejected("/work", "/opt/blood", "-bad", ["check"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["--privileged"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["--network", "host"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["-v", "/:/host"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["--volume=/:/host"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["--pid=host"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["--ipc=host"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["--cap-add=ALL"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["test", "-k", "../escape"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["test", "-k", "--privileged"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["test", "-k"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["build", "-o", "/tmp/out,rw"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["build", "--target", "wasm32;id"])
+    assert_docker_args_rejected("/work", "/opt/blood", img, ["run", "evil.blood"])
+}
+
+test "oci_sandbox_enabled defaults fail-closed to false" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+        let store = dummy_oci_store()
+        assert !oci_sandbox_enabled(store)
+    }
+}
+
+test "oci_sandbox_enabled fails closed under Env.Test when enabled without valid preflight" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+        let store = dummy_oci_store()
+        assert !oci_sandbox_enabled(store)
+
+        std.sys.Env.Test.set("BLOOD_MCP_OCI_SANDBOX", "1")
+        std.sys.Env.Test.set("BLOOD_MCP_OCI_IMAGE", "--bad-image")
+        assert !oci_sandbox_enabled(store)
+
+        std.sys.Env.Test.set("BLOOD_MCP_OCI_IMAGE", "nonexistent.invalid/blood/no-such-image:0.0.28")
+        assert !oci_sandbox_enabled(store)
+
+        std.sys.Env.Test.set("BLOOD_MCP_OCI_SANDBOX", "0")
+        std.sys.Env.Test.set("BLOOD_MCP_OCI_IMAGE", "ghcr.io/blood-lang/blood:0.0.28")
+        assert !oci_sandbox_enabled(store)
+    }
+}
+
+test "oci_sandbox_preflight returns false cleanly for nonexistent image" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        assert !oci_sandbox_preflight("nonexistent.invalid/blood/no-such-image:0.0.28")
+        assert !oci_sandbox_preflight("--privileged")
+    }
+}
+
+test "oci_docker_args accepts build opt dev release list and oci_run_blood rejects invalid inputs" {
+    let img = "ghcr.io/blood-lang/blood:0.0.28"
+    let build_args = oci_docker_args(
+        "/var/lib/blood-mcp/work",
+        "/opt/blood-0.0.28",
+        img,
+        ["build", "--release", "--opt", "2", "-o", "/tmp/out-bin"],
+    ) catch { _ => fail reject("unexpected reject") }
+    assert build_args[build_args.len() - 1] == "/tmp/out-bin"
+
+    let list_args = oci_docker_args(
+        "/var/lib/blood-mcp/work",
+        "/opt/blood-0.0.28",
+        img,
+        ["test", "--dev", "--list"],
+    ) catch { _ => fail reject("unexpected reject") }
+    assert list_args[list_args.len() - 1] == "--list"
+
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let rejected = try {
+            let _ = oci_run_blood("/work", "/opt/blood", img, ["--privileged"], 5_000_000_000)?
+            false
+        } catch {
+            Rejected { .. } => true
+        }
+        assert rejected
+    }
+}

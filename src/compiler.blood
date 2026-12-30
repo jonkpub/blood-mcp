@@ -233,7 +233,7 @@ priv fn allowed_flag(a: str) -> bool {
     a == "--json" || a == "--sig" || a == "--docs" || a == "--version" || a == "--all-reaching" || a == "-k" || a == "--target" || a == "-o" || a == "--list"
 }
 
-priv fn blood_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Rejected } {
+pub fn blood_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { Rejected } {
     if std.sys.Env.var_non_empty("BLOOD_MCP_BLOOD") is .Some(p) {
         require(!p.contains(".."), "invalid request")?
         return p
