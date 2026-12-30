@@ -1,0 +1,712 @@
+namespace blood_mcp
+
+priv fn tls_test_temp_dir(prefix: str) -> str needs { std.sys.Env, Native } fails { Rejected } {
+    let rnd = std.bytes.Bytes.zeroed(8)
+    let sl = rnd.slice_mut(0, 8)
+    require(Native.rand_bytes(mut sl) == 0, "rng failed")?
+    let name = prefix.clone()
+    name.push("-")
+    name.push(hex_of(sl))
+    let dir = join_path(std.sys.temp_dir(), name)
+    require(Native.mkdir_0700(std.bytes.of_str(dir)) == 0, "temp dir failed")?
+    require(Native.chmod(std.bytes.of_str(dir), 0o700) == 0, "temp dir chmod failed")?
+    dir
+}
+
+priv fn tls_test_cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+priv fn tls_test_gen_self_signed(
+    cert_path: str,
+    key_path: str,
+    cn: str,
+    san: str,
+) needs { std.sys.Process, Native } fails { Rejected } {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    std.sys.arg(mut cmd, "req")
+    std.sys.arg(mut cmd, "-x509")
+    std.sys.arg(mut cmd, "-newkey")
+    std.sys.arg(mut cmd, "ec")
+    std.sys.arg(mut cmd, "-pkeyopt")
+    std.sys.arg(mut cmd, "ec_paramgen_curve:P-256")
+    std.sys.arg(mut cmd, "-nodes")
+    std.sys.arg(mut cmd, "-keyout")
+    std.sys.arg(mut cmd, key_path)
+    std.sys.arg(mut cmd, "-out")
+    std.sys.arg(mut cmd, cert_path)
+    std.sys.arg(mut cmd, "-days")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-subj")
+    let subj = "/CN="
+    subj.push(cn)
+    std.sys.arg(mut cmd, subj)
+    std.sys.arg(mut cmd, "-addext")
+    std.sys.arg(mut cmd, "basicConstraints=critical,CA:FALSE")
+    std.sys.arg(mut cmd, "-addext")
+    std.sys.arg(mut cmd, "keyUsage=critical,digitalSignature")
+    std.sys.arg(mut cmd, "-addext")
+    std.sys.arg(mut cmd, "extendedKeyUsage=serverAuth")
+    std.sys.arg(mut cmd, "-addext")
+    let san_ext = "subjectAltName="
+    san_ext.push(san)
+    std.sys.arg(mut cmd, san_ext)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+
+    let _out = std.sys.Process.run(cmd) catch {
+        _ => fail reject("openssl keygen failed")
+    }
+    require(Native.chmod(std.bytes.of_str(cert_path), 0o600) == 0, "chmod cert failed")?
+    require(Native.chmod(std.bytes.of_str(key_path), 0o600) == 0, "chmod key failed")?
+}
+
+priv fn tls_test_open_err(
+    cert_path: str,
+    key_path: str,
+    server_name: str,
+) -> bool needs { tls.Tls, std.sys.Fs, Native } {
+    let res: Result<tls.Server, Rejected> = try {
+        .Ok(tls_open_server_from_files(cert_path, key_path, server_name)?)
+    } catch {
+        err => .Err(err)
+    }
+    match move res {
+        .Ok(srv) => {
+            tls.Tls.close_server(move srv)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn tls_test_run_client(
+    port: u16,
+    cert_pem: str,
+    sni_host: str,
+    req_raw: str,
+) -> str needs { tls.awslc.Sys, std.sys.Net, std.sys.Clock } {
+  provide { tls.awslc.Live } {
+    let store = tls.TrustStore.from_pem(std.bytes.of_str(cert_pem)) catch {
+        _ => return "ERR:trust_store"
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let sname = tls.ServerName.parse(sni_host) catch {
+        _ => return "ERR:server_name"
+    }
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        _ => return "ERR:connect"
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    let conn = tls.Tls.open_client(
+        sname,
+        roots,
+        ["http/1.1"],
+        [],
+        [0x11u8; 32],
+        std.sys.Clock.wall(),
+    ) catch {
+        _ => return "ERR:open_client"
+    }
+
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let plain: Vec<u8> = []
+    let net_buf = std.bytes.Bytes.new()
+
+    let res: Result<str, Rejected> = try {
+        // Drive TLS 1.3 client handshake.
+        loop {
+            let st = tls.Tls.step(conn, mut rx, mut tx) catch {
+                _ => fail reject("client step failed")
+            }
+            if !tx.is_empty() {
+                tls_write_all(sock, tx.view_of())?
+                tx.clear()
+            }
+            match st {
+                .Established { peer } => {
+                    require(peer.alpn == .Some("http/1.1"), "alpn mismatch")?
+                    break
+                }
+                .NeedMore => {
+                    net_buf.clear()
+                    let n = std.sys.Net.recv_upto(sock, mut net_buf, 16_384) catch {
+                        _ => fail reject("client recv failed")
+                    }
+                    require(n > 0, "client handshake eof")?
+                    rx.push_bytes(net_buf.view_of())
+                }
+                .ServerEstablished { .. } => fail reject("unexpected server state")
+            }
+        }
+
+        // Send encrypted HTTP/1.1 request.
+        tls.Tls.seal_pair(conn, std.bytes.of_str(req_raw), [], mut tx) catch {
+            _ => fail reject("client seal failed")
+        }
+        tls_write_all(sock, tx.view_of())?
+        tx.clear()
+
+        // Read encrypted HTTP/1.1 response until PeerClosed.
+        loop {
+            let op = tls.Tls.open_record(conn, mut rx, mut plain, mut tx) catch {
+                _ => fail reject("client open_record failed")
+            }
+            if !tx.is_empty() {
+                tls_write_all(sock, tx.view_of())?
+                tx.clear()
+            }
+            match op {
+                .Data | .Handled => ()
+                .PeerClosed => break
+                .NeedMore => {
+                    net_buf.clear()
+                    let n = std.sys.Net.recv_upto(sock, mut net_buf, 16_384) catch {
+                        _ => fail reject("client resp recv failed")
+                    }
+                    if n == 0 { break }
+                    rx.push_bytes(net_buf.view_of())
+                }
+            }
+        }
+        let resp_bytes = std.bytes.Bytes.from_vec(move plain)
+        let resp = bytes_to_str(resp_bytes)?
+        .Ok(resp)
+    } catch {
+        err => .Err(err)
+    }
+    tls.Tls.close(move conn)
+    match res {
+        .Ok(s) => s
+        .Err(err) => {
+            let msg = "ERR:"
+            msg.push(err.message)
+            msg
+        }
+    }
+  }
+}
+
+test "tls_strip_port strips port from ipv4, dns, and bracketed ipv6" {
+    assert tls_strip_port("127.0.0.1:8716") == "127.0.0.1"
+    assert tls_strip_port("project.example.invalid:8443") == "project.example.invalid"
+    assert tls_strip_port("project.example.invalid") == "project.example.invalid"
+    assert tls_strip_port("[::1]:8443") == "::1"
+    assert tls_strip_port("::1") == "::1"
+    assert tls_strip_port("") == ""
+}
+
+test "tls_env_config fails closed on partial config and invalid paths" {
+  provide { std.sys.Env.Test } {
+    // Both unset -> .None
+    let unset = tls_env_config() catch { e => fail e }
+    assert unset is .None
+
+    // Only cert set -> Rejected
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_CERT", "/etc/blood/cert.pem")
+    let only_cert = try { tls_env_config()? }
+    assert only_cert is .Err(_)
+
+    // Only key set -> Rejected
+    std.sys.Env.Test.unset("BLOOD_MCP_TLS_CERT")
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_KEY", "/etc/blood/key.pem")
+    let only_key = try { tls_env_config()? }
+    assert only_key is .Err(_)
+
+    // Relative cert path -> Rejected
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_CERT", "cert.pem")
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_KEY", "/etc/blood/key.pem")
+    assert (try { tls_env_config()? }) is .Err(_)
+
+    // Relative key path -> Rejected
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_CERT", "/etc/blood/cert.pem")
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_KEY", "./key.pem")
+    assert (try { tls_env_config()? }) is .Err(_)
+
+    // Traversal .. -> Rejected
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_CERT", "/etc/blood/../secret/cert.pem")
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_KEY", "/etc/blood/key.pem")
+    assert (try { tls_env_config()? }) is .Err(_)
+
+    // Control char -> Rejected
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_CERT", "/etc/blood/cert.pem")
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_KEY", "/etc/blood/key\n.pem")
+    assert (try { tls_env_config()? }) is .Err(_)
+
+    // Empty value -> Rejected
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_CERT", "")
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_KEY", "/etc/blood/key.pem")
+    assert (try { tls_env_config()? }) is .Err(_)
+
+    // Both valid -> .Some
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_CERT", "/etc/blood/cert.pem")
+    std.sys.Env.Test.set("BLOOD_MCP_TLS_KEY", "/etc/blood/key.pem")
+    let ok = tls_env_config() catch { e => fail e }
+    assert ok == .Some(TlsCertPaths {
+        cert_path: "/etc/blood/cert.pem",
+        key_path: "/etc/blood/key.pem",
+    })
+  }
+}
+
+test "tls_open_server_from_files rejects non-0600 perms, mismatched key, and tls.Disabled" {
+  provide { tls.awslc.Sys, tls.awslc.Live, Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    let dir = tls_test_temp_dir("blood-tls-neg") catch { e => fail e }
+    defer tls_test_cleanup_dir(dir)
+
+    let cert1 = join_path(dir, "cert1.pem")
+    let key1 = join_path(dir, "key1.pem")
+    let cert2 = join_path(dir, "cert2.pem")
+    let key2 = join_path(dir, "key2.pem")
+    tls_test_gen_self_signed(cert1, key1, "project.example.invalid", "DNS:project.example.invalid") catch { e => fail e }
+    tls_test_gen_self_signed(cert2, key2, "other.example.invalid", "DNS:other.example.invalid") catch { e => fail e }
+
+    // Valid open with port-stripped DNS name and IPv4:port works
+    let srv_dns = tls_open_server_from_files(cert1, key1, "project.example.invalid:8443") catch { e => fail e }
+    tls.Tls.close_server(move srv_dns)
+    let srv_ip = tls_open_server_from_files(cert1, key1, "127.0.0.1:8716") catch { e => fail e }
+    tls.Tls.close_server(move srv_ip)
+
+    // Mismatched cert/key rejected
+    assert tls_test_open_err(cert1, key2, "project.example.invalid")
+
+    // Non-private 0644 key rejected
+    assert Native.chmod(std.bytes.of_str(key1), 0o644) == 0
+    assert tls_test_open_err(cert1, key1, "project.example.invalid")
+    assert Native.chmod(std.bytes.of_str(key1), 0o600) == 0
+
+    // Non-private 0644 cert rejected
+    assert Native.chmod(std.bytes.of_str(cert1), 0o644) == 0
+    assert tls_test_open_err(cert1, key1, "project.example.invalid")
+    assert Native.chmod(std.bytes.of_str(cert1), 0o600) == 0
+
+    // Missing / relative / traversal paths rejected
+    assert tls_test_open_err(join_path(dir, "missing.pem"), key1, "project.example.invalid")
+    assert tls_test_open_err("cert1.pem", key1, "project.example.invalid")
+    assert tls_test_open_err(cert1, "/tmp/../etc/passwd", "project.example.invalid")
+
+    // tls.Disabled fails closed
+    provide { tls.Disabled } {
+        assert tls_test_open_err(cert1, key1, "project.example.invalid")
+    }
+  }
+}
+
+test "tls_server completes real TLS 1.3 HTTP/1.1 round-trip and cleans up errors" {
+  provide { tls.awslc.Sys, tls.awslc.Live, Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Threads.Live } {
+    let dir = tls_test_temp_dir("blood-tls-e2e") catch { e => fail e }
+    defer tls_test_cleanup_dir(dir)
+
+    let cert_path = join_path(dir, "server.crt")
+    let key_path = join_path(dir, "server.key")
+    tls_test_gen_self_signed(
+        cert_path,
+        key_path,
+        "project.example.invalid",
+        "DNS:project.example.invalid,IP:127.0.0.1",
+    ) catch { e => fail e }
+
+    let cert_pem = bytes_to_str(read_private(cert_path, 65_536) catch { e => fail e }) catch { e => fail e }
+    let srv = tls_open_server_from_files(cert_path, key_path, "project.example.invalid:8443") catch { e => fail e }
+    defer tls.Tls.close_server(move srv)
+
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch {
+        _ => fail reject("listen failed")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => fail reject("local_port failed")
+    }
+
+    let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let req_raw = "POST /mcp HTTP/1.1\r\nHost: project.example.invalid:8443\r\nContent-Type: application/json\r\nContent-Length: "
+    std.text.push_u64(mut req_raw, req_body.len())
+    req_raw.push("\r\n\r\n")
+    req_raw.push(req_body)
+
+    let client_handle = match std.sys.Thread.spawn(
+        (port, cert_pem, req_raw.clone()),
+        { move args => tls_test_run_client(args.0, args.1, "project.example.invalid", args.2) },
+    ) {
+        .Ok(th) => th
+        .Err(_) => fail reject("thread spawn failed")
+    }
+
+    let sock = std.sys.Net.accept(listener) catch {
+        _ => {
+            let _ = std.sys.Thread.join(move client_handle)
+            fail reject("accept failed")
+        }
+    }
+    std.sys.Net.set_nonblocking(sock, true) catch {
+        _ => {
+            std.sys.Net.close_quiet(move sock)
+            let _ = std.sys.Thread.join(move client_handle)
+            fail reject("set_nonblocking failed")
+        }
+    }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let (conn, plain) = tls_accept_and_read_http(srv, sock, 65_536, deadline) catch {
+        err => {
+            std.sys.Net.close_quiet(move sock)
+            let _ = std.sys.Thread.join(move client_handle)
+            fail err
+        }
+    }
+    let got_req = bytes_to_str(plain) catch {
+        err => {
+            tls.Tls.close(move conn)
+            std.sys.Net.close_quiet(move sock)
+            let _ = std.sys.Thread.join(move client_handle)
+            fail err
+        }
+    }
+    assert got_req == req_raw
+
+    let resp_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+    std.text.push_u64(mut resp_head, resp_body.len())
+    resp_head.push("\r\nConnection: close\r\n\r\n")
+    tls_write_response_and_close(move conn, sock, std.bytes.of_str(resp_head), std.bytes.of_str(resp_body))
+    std.sys.Net.close_quiet(move sock)
+
+    let client_resp = std.sys.Thread.join(move client_handle)
+    let expected_resp = resp_head.clone()
+    expected_resp.push(resp_body)
+    assert client_resp == expected_resp
+
+    // Error-path test 1: immediate EOF during handshake cleans up Conn and returns Rejected.
+    let eof_client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        _ => fail reject("eof connect failed")
+    }
+    let eof_srv_sock = std.sys.Net.accept(listener) catch {
+        _ => {
+            std.sys.Net.close_quiet(move eof_client)
+            fail reject("eof accept failed")
+        }
+    }
+    std.sys.Net.close_quiet(move eof_client)
+    let eof_res = try {
+        let (c, _b) = tls_accept_and_read_http(srv, eof_srv_sock, 65_536, std.sys.Clock.now() + 2_000_000_000)?
+        tls.Tls.close(move c)
+        false
+    } catch {
+        Rejected { .. } => true
+    }
+    std.sys.Net.close_quiet(move eof_srv_sock)
+    assert eof_res
+
+    // Error-path test 2: plaintext HTTP sent to TLS listener cleans up Conn and returns Rejected.
+    let raw_client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        _ => fail reject("raw connect failed")
+    }
+    let raw_srv_sock = std.sys.Net.accept(listener) catch {
+        _ => {
+            std.sys.Net.close_quiet(move raw_client)
+            fail reject("raw accept failed")
+        }
+    }
+    std.sys.Net.send(raw_client, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") catch { _ => () }
+    std.sys.Net.close_quiet(move raw_client)
+    let raw_res = try {
+        let (c, _b) = tls_accept_and_read_http(srv, raw_srv_sock, 65_536, std.sys.Clock.now() + 2_000_000_000)?
+        tls.Tls.close(move c)
+        false
+    } catch {
+        Rejected { .. } => true
+    }
+    std.sys.Net.close_quiet(move raw_srv_sock)
+    assert raw_res
+
+    // Error-path test 3: expired deadline cleans up Conn and returns Rejected.
+    let exp_client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        _ => fail reject("exp connect failed")
+    }
+    let exp_srv_sock = std.sys.Net.accept(listener) catch {
+        _ => {
+            std.sys.Net.close_quiet(move exp_client)
+            fail reject("exp accept failed")
+        }
+    }
+    let exp_res = try {
+        let (c, _b) = tls_accept_and_read_http(srv, exp_srv_sock, 65_536, 0)?
+        tls.Tls.close(move c)
+        false
+    } catch {
+        Rejected { .. } => true
+    }
+    std.sys.Net.close_quiet(move exp_srv_sock)
+    std.sys.Net.close_quiet(move exp_client)
+    assert exp_res
+  }
+}
+
+priv fn tls_test_gen_ed25519(
+    cert_path: str,
+    key_path: str,
+    cn: str,
+    san: str,
+) needs { std.sys.Process, Native } fails { Rejected } {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    std.sys.arg(mut cmd, "req")
+    std.sys.arg(mut cmd, "-x509")
+    std.sys.arg(mut cmd, "-newkey")
+    std.sys.arg(mut cmd, "ed25519")
+    std.sys.arg(mut cmd, "-nodes")
+    std.sys.arg(mut cmd, "-keyout")
+    std.sys.arg(mut cmd, key_path)
+    std.sys.arg(mut cmd, "-out")
+    std.sys.arg(mut cmd, cert_path)
+    std.sys.arg(mut cmd, "-days")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-subj")
+    let subj = "/CN="
+    subj.push(cn)
+    std.sys.arg(mut cmd, subj)
+    std.sys.arg(mut cmd, "-addext")
+    std.sys.arg(mut cmd, "basicConstraints=critical,CA:FALSE")
+    std.sys.arg(mut cmd, "-addext")
+    std.sys.arg(mut cmd, "keyUsage=critical,digitalSignature")
+    std.sys.arg(mut cmd, "-addext")
+    std.sys.arg(mut cmd, "extendedKeyUsage=serverAuth")
+    std.sys.arg(mut cmd, "-addext")
+    let san_ext = "subjectAltName="
+    san_ext.push(san)
+    std.sys.arg(mut cmd, san_ext)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+
+    let _out = std.sys.Process.run(cmd) catch {
+        _ => fail reject("openssl ed25519 keygen failed")
+    }
+    require(Native.chmod(std.bytes.of_str(cert_path), 0o600) == 0, "chmod cert failed")?
+    require(Native.chmod(std.bytes.of_str(key_path), 0o600) == 0, "chmod key failed")?
+}
+
+priv fn tls_test_run_split_client(
+    port: u16,
+    cert_pem: str,
+    sni_host: str,
+    req_head: str,
+    req_body: str,
+) -> str needs { tls.awslc.Sys, std.sys.Net, std.sys.Clock } {
+  provide { tls.awslc.Live } {
+    let store = tls.TrustStore.from_pem(std.bytes.of_str(cert_pem)) catch {
+        _ => return "ERR:trust_store"
+    }
+    let roots = std.sync.Shared.new<tls.TrustStore>(move store)
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let sname = tls.ServerName.parse(sni_host) catch {
+        _ => return "ERR:server_name"
+    }
+    let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        _ => return "ERR:connect"
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    let conn = tls.Tls.open_client(
+        sname,
+        roots,
+        ["http/1.1"],
+        [],
+        [0x22u8; 32],
+        std.sys.Clock.wall(),
+    ) catch {
+        _ => return "ERR:open_client"
+    }
+
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let plain: Vec<u8> = []
+    let net_buf = std.bytes.Bytes.new()
+
+    let res: Result<str, Rejected> = try {
+        loop {
+            let st = tls.Tls.step(conn, mut rx, mut tx) catch {
+                _ => fail reject("client step failed")
+            }
+            if !tx.is_empty() {
+                tls_write_all(sock, tx.view_of())?
+                tx.clear()
+            }
+            match st {
+                .Established { .. } => break
+                .NeedMore => {
+                    net_buf.clear()
+                    let n = std.sys.Net.recv_upto(sock, mut net_buf, 16_384) catch {
+                        _ => fail reject("client recv failed")
+                    }
+                    require(n > 0, "client handshake eof")?
+                    rx.push_bytes(net_buf.view_of())
+                }
+                .ServerEstablished { .. } => fail reject("unexpected server state")
+            }
+        }
+
+        // Send headers and body in two separate TLS records.
+        tls.Tls.seal_pair(conn, std.bytes.of_str(req_head), [], mut tx) catch {
+            _ => fail reject("client seal head failed")
+        }
+        tls_write_all(sock, tx.view_of())?
+        tx.clear()
+
+        tls.Tls.seal_pair(conn, std.bytes.of_str(req_body), [], mut tx) catch {
+            _ => fail reject("client seal body failed")
+        }
+        tls_write_all(sock, tx.view_of())?
+        tx.clear()
+
+        loop {
+            let op = tls.Tls.open_record(conn, mut rx, mut plain, mut tx) catch {
+                _ => fail reject("client open_record failed")
+            }
+            if !tx.is_empty() {
+                tls_write_all(sock, tx.view_of())?
+                tx.clear()
+            }
+            match op {
+                .Data | .Handled => ()
+                .PeerClosed => break
+                .NeedMore => {
+                    net_buf.clear()
+                    let n = std.sys.Net.recv_upto(sock, mut net_buf, 16_384) catch {
+                        _ => fail reject("client resp recv failed")
+                    }
+                    if n == 0 { break }
+                    rx.push_bytes(net_buf.view_of())
+                }
+            }
+        }
+        let resp_bytes = std.bytes.Bytes.from_vec(move plain)
+        .Ok(bytes_to_str(resp_bytes)?)
+    } catch {
+        err => .Err(err)
+    }
+    tls.Tls.close(move conn)
+    match res {
+        .Ok(s) => s
+        .Err(err) => {
+            let msg = "ERR:"
+            msg.push(err.message)
+            msg
+        }
+    }
+  }
+}
+
+test "tls_server handles Ed25519 cert, split records, multi-record response, and rejects smuggling headers" {
+  provide { tls.awslc.Sys, tls.awslc.Live, Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Threads.Live } {
+    let dir = tls_test_temp_dir("blood-tls-ed") catch { e => fail e }
+    defer tls_test_cleanup_dir(dir)
+
+    let cert_path = join_path(dir, "ed.crt")
+    let key_path = join_path(dir, "ed.key")
+    tls_test_gen_ed25519(cert_path, key_path, "ed.example.invalid", "DNS:ed.example.invalid") catch { e => fail e }
+
+    let cert_pem = bytes_to_str(read_private(cert_path, 65_536) catch { e => fail e }) catch { e => fail e }
+    let srv = tls_open_server_from_files(cert_path, key_path, "ed.example.invalid:8443") catch { e => fail e }
+    defer tls.Tls.close_server(move srv)
+
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch {
+        _ => fail reject("listen failed")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => fail reject("local_port failed")
+    }
+
+    let req_body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}"
+    let req_head = "POST /mcp HTTP/1.1\r\nHost: ed.example.invalid:8443\r\nContent-Length: "
+    std.text.push_u64(mut req_head, req_body.len())
+    req_head.push("\r\n\r\n")
+
+    let client_handle = match std.sys.Thread.spawn(
+        (port, cert_pem.clone(), req_head.clone(), req_body.clone()),
+        { move args => tls_test_run_split_client(args.0, args.1, "ed.example.invalid", args.2, args.3) },
+    ) {
+        .Ok(th) => th
+        .Err(_) => fail reject("thread spawn failed")
+    }
+
+    let sock = std.sys.Net.accept(listener) catch {
+        _ => {
+            let _ = std.sys.Thread.join(move client_handle)
+            fail reject("accept failed")
+        }
+    }
+    std.sys.Net.set_nonblocking(sock, true) catch {
+        _ => {
+            std.sys.Net.close_quiet(move sock)
+            let _ = std.sys.Thread.join(move client_handle)
+            fail reject("set_nonblocking failed")
+        }
+    }
+    let (conn, plain) = tls_accept_and_read_http(srv, sock, 65_536, std.sys.Clock.now() + 5_000_000_000) catch {
+        err => {
+            std.sys.Net.close_quiet(move sock)
+            let _ = std.sys.Thread.join(move client_handle)
+            fail err
+        }
+    }
+    let expected_req = req_head.clone()
+    expected_req.push(req_body)
+    let got_req = bytes_to_str(plain) catch {
+        err => {
+            tls.Tls.close(move conn)
+            std.sys.Net.close_quiet(move sock)
+            let _ = std.sys.Thread.join(move client_handle)
+            fail err
+        }
+    }
+    assert got_req == expected_req
+
+    // Build a >20KB response body so seal_pair spans multiple TLS 1.3 records.
+    let big_body = ""
+    for _i in 0..20_480 {
+        big_body.push("x")
+    }
+    let resp_head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 20480\r\nConnection: close\r\n\r\n"
+    tls_write_response_and_close(move conn, sock, std.bytes.of_str(resp_head), std.bytes.of_str(big_body))
+    std.sys.Net.close_quiet(move sock)
+
+    let got_resp = std.sys.Thread.join(move client_handle)
+    let expected_resp = resp_head.clone()
+    expected_resp.push(big_body)
+    assert got_resp == expected_resp
+
+    // Transfer-Encoding / duplicate Content-Length / oversized Content-Length rejected cleanly.
+    let bad_reqs: Vec<str> = [
+        "POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST /mcp HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi",
+        "POST /mcp HTTP/1.1\r\nContent-Length: 999999\r\n\r\nhi",
+    ]
+    for bad in bad_reqs {
+        let ch = match std.sys.Thread.spawn(
+            (port, cert_pem.clone(), bad.clone()),
+            { move args => tls_test_run_client(args.0, args.1, "ed.example.invalid", args.2) },
+        ) {
+            .Ok(th) => th
+            .Err(_) => fail reject("thread spawn failed")
+        }
+        let s2 = std.sys.Net.accept(listener) catch {
+            _ => {
+                let _ = std.sys.Thread.join(move ch)
+                fail reject("accept failed")
+            }
+        }
+        let rejected = try {
+            let (c2, _p2) = tls_accept_and_read_http(srv, s2, 65_536, std.sys.Clock.now() + 5_000_000_000)?
+            tls.Tls.close(move c2)
+            false
+        } catch {
+            Rejected { .. } => true
+        }
+        std.sys.Net.close_quiet(move s2)
+        let _ = std.sys.Thread.join(move ch)
+        assert rejected
+    }
+  }
+}

@@ -40,7 +40,7 @@ priv fn staging_b64url_decode_str(seg: str) -> str fails { Rejected } {
 }
 
 test "staging rs256 jwt issuance enforces ttl cap, non-empty claims, and verifies round-trip" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let dir = staging_temp_dir("blood-staging-jwt") catch { e => fail e }
     defer staging_cleanup_dir(dir)
 
@@ -112,7 +112,7 @@ test "staging rs256 jwt issuance enforces ttl cap, non-empty claims, and verifie
 }
 
 test "staging_verify_read_only_auth passes read_prefixes and fails closed on invalid tokens" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let dir = staging_temp_dir("blood-staging-auth") catch { e => fail e }
     defer staging_cleanup_dir(dir)
 
@@ -159,7 +159,7 @@ test "staging_verify_read_only_auth passes read_prefixes and fails closed on inv
 }
 
 test "staging_create_reviewed_manifest walks allowed roots and rejects symlinks, sealed, key material, and traversal" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let dir = staging_temp_dir("blood-staging-manifest") catch { e => fail e }
     defer staging_cleanup_dir(dir)
 
@@ -239,7 +239,7 @@ test "staging_create_reviewed_manifest walks allowed roots and rejects symlinks,
 }
 
 test "full owner staging cutover flow: register, health, audit-verify, migrate-dry-run, and read_prefixes jwt" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let root = staging_temp_dir("blood-staging-cutover") catch { e => fail e }
     defer staging_cleanup_dir(root)
 

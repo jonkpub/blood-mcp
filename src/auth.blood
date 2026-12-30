@@ -16,6 +16,7 @@ pub struct OauthClient {
 pub struct OauthKey {
     pub kid: str
     pub pem: str
+    pub alg: str = "RS256"
 }
 
 @derive(std.Json)
@@ -34,16 +35,16 @@ struct JwtHeader {
 }
 
 @derive(std.Json)
-struct JwtClaims {
-    iss: str
-    aud: str
-    sub: str
-    client_id: str
-    jti: str
-    exp: i64
-    iat: i64
-    nbf: i64 = 0
-    scope: str
+pub struct JwtClaims {
+    pub iss: str
+    pub aud: str
+    pub sub: str
+    pub client_id: str
+    pub jti: str
+    pub exp: i64
+    pub iat: i64
+    pub nbf: i64 = 0
+    pub scope: str
 }
 
 pub struct Principal {
@@ -60,6 +61,8 @@ pub struct AuthState {
     pub oauth: OauthFile
     pub pems: Map<str, str>
     pub default_pem: str
+    pub ed25519_keys: Map<str, str>
+    pub default_ed25519: str
     pub revoked_mtime: i64
     pub revoked: Vec<str>
     pub disabled_mtime: i64
@@ -75,6 +78,8 @@ pub fn auth_load(state: str) -> AuthState needs { std.sys.Fs, Native } fails { R
     }
     let pems = Map.new<str, str>()
     let default_pem = ""
+    let ed25519_keys = Map.new<str, str>()
+    let default_ed25519 = ""
     if oauth.keys.len() == 0 {
         let pem = read_private(join_path(state, "public.pem"), 8192)?
         require(Native.rsa_bits(pem.view_of()) >= 2048, "invalid public key")?
@@ -82,16 +87,35 @@ pub fn auth_load(state: str) -> AuthState needs { std.sys.Fs, Native } fails { R
     } else {
         for k in oauth.keys {
             let path = join_path(state, k.pem)
-            let pem = read_private(path, 8192)?
-            require(Native.rsa_bits(pem.view_of()) >= 2048, "invalid public key")?
-            pems.insert(k.kid.clone(), bytes_to_str(pem)?)
+            let raw_key = read_private(path, 8192)?
+            if k.alg == "RS256" {
+                require(Native.rsa_bits(raw_key.view_of()) >= 2048, "invalid public key")?
+                let pem_str = bytes_to_str(raw_key)?
+                pems.insert(k.kid.clone(), pem_str.clone())
+                if default_pem.len() == 0 {
+                    default_pem = pem_str
+                }
+            } else if k.alg == "EdDSA" {
+                let key_str = bytes_to_str(raw_key)?
+                let pk = eddsa_parse_hex32(key_str) catch { _ => fail reject("invalid public key") }
+                require(ed25519_pubkey_valid(pk), "invalid public key")?
+                let canonical = "ed25519:"
+                canonical.push(hex_of(pk))
+                ed25519_keys.insert(k.kid.clone(), canonical.clone())
+                if default_ed25519.len() == 0 {
+                    default_ed25519 = canonical
+                }
+            } else {
+                fail reject("invalid public key")
+            }
         }
-        default_pem = pems.get(oauth.keys[0].kid) catch { _ => fail reject("invalid public key") }
     }
     AuthState {
         oauth,
         pems,
         default_pem,
+        ed25519_keys,
+        default_ed25519,
         revoked_mtime: 0,
         revoked: [],
         disabled_mtime: 0,
@@ -132,27 +156,37 @@ priv fn load_label_list(path: str) -> Vec<str> needs { std.sys.Fs, Native } fail
     out
 }
 
-pub fn verify_bearer(mut auth: AuthState, state: str, token: str) -> Principal needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+pub fn verify_bearer(mut auth: AuthState, state: str, token: str) -> Principal needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } fails { Rejected } {
     auth_refresh(mut auth, state)?
     require(token.len() > 0 && token.len() <= 8192, "unauthorized")?
     let parts = token.split(".")
     require(parts.len() == 3, "unauthorized")?
     let header_bytes = b64url(parts[0])?
-    let payload_bytes = b64url(parts[1])?
-    let sig = b64url(parts[2])?
     let header = std.json.decode<JwtHeader>(bytes_to_str(header_bytes)?) catch { _ => fail reject("unauthorized") }
-    require(header.alg == "RS256" && header.typ == "at+jwt", "unauthorized")?
-    let pem = if header.kid.len() == 0 { auth.default_pem.clone() } else { auth.pems.get(header.kid) catch { _ => fail reject("unauthorized") } }
-    let msg = parts[0].clone()
-    msg.push(".")
-    msg.push(parts[1])
-    require(Native.rs256_verify(std.bytes.of_str(pem), std.bytes.of_str(msg), sig.view_of()) == 1, "unauthorized")?
-    let claims = std.json.decode<JwtClaims>(bytes_to_str(payload_bytes)?) catch { _ => fail reject("unauthorized") }
-    require(claims.iss == auth.oauth.issuer && claims.aud == auth.oauth.resource, "unauthorized")?
-    require(claims.exp > claims.iat && claims.exp - claims.iat <= 900, "unauthorized")?
+    require(header.typ == "at+jwt", "unauthorized")?
     let now = wall_seconds()
-    require(claims.iat <= now + 30 && claims.exp > now, "unauthorized")?
-    if claims.nbf != 0 { require(claims.nbf <= now, "unauthorized")? }
+    let claims = if header.alg == "RS256" {
+        let payload_bytes = b64url(parts[1])?
+        let sig = b64url(parts[2])?
+        let pem = if header.kid.len() == 0 { auth.default_pem.clone() } else { auth.pems.get(header.kid) catch { _ => fail reject("unauthorized") } }
+        require(pem.len() > 0, "unauthorized")?
+        let msg = parts[0].clone()
+        msg.push(".")
+        msg.push(parts[1])
+        require(Native.rs256_verify(std.bytes.of_str(pem), std.bytes.of_str(msg), sig.view_of()) == 1, "unauthorized")?
+        let c = std.json.decode<JwtClaims>(bytes_to_str(payload_bytes)?) catch { _ => fail reject("unauthorized") }
+        require(c.iss == auth.oauth.issuer && c.aud == auth.oauth.resource, "unauthorized")?
+        require(c.exp > c.iat && c.exp - c.iat <= 900, "unauthorized")?
+        require(c.iat <= now + 30 && c.exp > now, "unauthorized")?
+        if c.nbf != 0 { require(c.nbf <= now, "unauthorized")? }
+        c
+    } else if header.alg == "EdDSA" {
+        let pub_spec = if header.kid.len() == 0 { auth.default_ed25519.clone() } else { auth.ed25519_keys.get(header.kid) catch { _ => fail reject("unauthorized") } }
+        require(pub_spec.len() > 0, "unauthorized")?
+        eddsa_verify_oauth_jwt(token, pub_spec, auth.oauth.issuer, auth.oauth.resource, now)?
+    } else {
+        fail reject("unauthorized")
+    }
     let client = find_client(auth.oauth.clients, claims.sub, claims.client_id)?
     require(!client.disabled, "unauthorized")?
     for d in auth.disabled { require(d != client.label, "unauthorized")? }

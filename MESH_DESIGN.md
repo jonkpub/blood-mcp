@@ -10,7 +10,7 @@ public endpoint or remote command execution is included.
 Use a fresh private SQLite database for each resource and trust domain. Protect
 the database, key registry, clock and coordinator key as trusted local state.
 The host must supply current time and current revocations on every call.
-`mesh_dispatch_raw` checks metadata policy, registered RS256 identity, scopes,
+`mesh_dispatch_raw` checks metadata policy, registered RS256 or Ed25519 (`ed25519:<64-hex>`) identity, scopes,
 time, nonce, session and transition-specific fences. State changes and successful
 request nonces commit together. Replay restores a compatible checkpoint and
 contiguous events. The database is trusted, with no tamper-proof log or migration
@@ -26,10 +26,11 @@ trusted local state with no tamper-proof log or cross-version migration.
 
 A signed holder request alone cannot make the session ready. Raw requests
 fail closed. The optional launcher gate checks both the owner's Ed25519
-`wake.json` intent (via OpenSSL 3 `EVP_PKEY_ED25519`) and an independently
-pinned RS256 countersignature. Its local fixture limits use of the reducer
-to a small lifecycle subset. The coordinator delegates the Iroh read itself
-to the launcher and transport.
+`wake.json` intent (via `crypto.awslc` / `crypto.Crypto` DI; HMAC-SHA-256 also
+runs over `crypto.Crypto`) and an independently pinned RS256 or Ed25519
+countersignature. Its local fixture limits use of the reducer to a small
+lifecycle subset. The coordinator delegates the Iroh read itself to the
+launcher and transport.
 
 For `terminated` or `unavailable` sessions, wake pings fail closed with
 `provider_restart_required`. The owner CLI provides `./blood-mcp staging-verify STATE [SOURCE_DIR]`

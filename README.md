@@ -8,8 +8,8 @@ A project-scoped MCP bridge for reviewing files and coordinating agents. This re
 - Owner-local project registration, versioned migration/rollback, Blood 0.0.28 compiler diagnostics/docs, AGENTS.md review, scoped event feeds, and fail-closed opt-in OCI sandboxing for `blood_test` / `blood_build` (disabled by default unless `BLOOD_MCP_OCI_SANDBOX=1`, a valid `BLOOD_MCP_OCI_IMAGE`, and a passing Docker preflight are present).
 - Atomic multi-file edits on **per-client review branches**, conditioned on revision and file hashes. Immutable synthetic baseline (`main`), bounded storage/history, rejected traversal and symlinks.
 - Owner-local coordinator CLI, including `staging-verify` and `provider-restart` (`local_supervisor`, `container_runtime --container IMAGE NAME`, optional RS256-signed `provider_restart_ack`). Guidance is bounded and idempotent; submitting client labels are visible only to the coordinator.
-- Local STDIO with bounded framing (512 KiB). Loopback Streamable HTTP with RS256 access tokens, Host/Origin checks, duplicate-header rejection, and per-tool scopes.
-- Mesh coordination prototype ([MESH_DESIGN.md](MESH_DESIGN.md)) and observation gate ([OBSERVATION.md](OBSERVATION.md)) with native OpenSSL 3 Ed25519 (`EVP_PKEY_ED25519`) wake-intent verification, atomic SQLite checkpoint compaction (`mesh_compact`), a freestanding Blood `0.0.28` WASM DO kernel in `mesh-do/blood-kernel/` (`caps: []`, 0 host imports), and an isolated staging Worker/DO in `mesh-do/src/staging.ts` (`mesh-do/wrangler.staging.jsonc`), while `mesh-do/src/index.ts` remains the local prototype.
+- Local STDIO with bounded framing (512 KiB). Loopback Streamable HTTP (or optional native TLS 1.3 via `tls.awslc`) with RS256 and EdDSA (`Ed25519`) access tokens, Host/Origin checks, duplicate-header rejection, and per-tool scopes.
+- Mesh coordination prototype ([MESH_DESIGN.md](MESH_DESIGN.md)) and observation gate ([OBSERVATION.md](OBSERVATION.md)) with AWS-LC `crypto.Crypto` DI (`crypto.awslc`) Ed25519 wake-intent verification and HMAC-SHA-256, optional `"ed25519:<64-hex>"` mesh keys alongside RS256, atomic SQLite checkpoint compaction (`mesh_compact`), a freestanding Blood `0.0.28` WASM DO kernel in `mesh-do/blood-kernel/` (`caps: []`, 0 host imports), and an isolated staging Worker/DO in `mesh-do/src/staging.ts` (`mesh-do/wrangler.staging.jsonc`), while `mesh-do/src/index.ts` remains the local prototype.
 
 This is a reference, not a production-hosted service. Register real project data privately on an authorized owner-controlled deployment.
 
@@ -20,7 +20,7 @@ This is a reference, not a production-hosted service. Register real project data
 | Blood | 0.0.28 |
 | PsychoScript Blood runtime | 0.21.0 (vendored, MIT) |
 | MCP protocol | 2026-07-28 plus handshake 2025-11-25 / 2025-06-18 via Blood `pkg/mcp` |
-| RS256 / Ed25519 / SHA-256 | OpenSSL 3 via FFI (see [CRYPTO.md](CRYPTO.md)) |
+| Crypto / TLS | AWS-LC DI (`crypto.awslc` HMAC-SHA-256 + Ed25519, `pkg/jwt` EdDSA, optional `tls.awslc` TLS 1.3; upstream pre-alpha/unaudited) + OpenSSL 3 FFI (RS256, SHA-256; see [CRYPTO.md](CRYPTO.md)) |
 
 ## Build and test
 
@@ -96,9 +96,11 @@ Keep the server on loopback. Terminate TLS in front of it.
 }
 ```
 
-The private state directory needs `oauth.json`, the issuer RSA public key, and `revoked.txt`. Tokens must be RS256 `at+jwt` with exact issuer and audience, `sub`, `client_id`, `exp`, `iat`, `jti`, and a scope containing `blood.read`. Optional scopes are `blood.write` and `blood.guidance`, only when that client's configured ceiling allows them. Unknown, wildcard, duplicate, write-only, and escalated scopes fail closed. Missing client `scopes` default to read-only. Lifetime must be ≤ 15 minutes.
+The private state directory needs `oauth.json`, the issuer public key(s), and `revoked.txt`. Tokens must be RS256 or EdDSA (`"alg": "EdDSA"` in `keys[]` pointing to a `0600` file containing `ed25519:<64-hex>`) `at+jwt` with exact issuer and audience, `sub`, `client_id`, `exp`, `iat`, `jti`, and a scope containing `blood.read`; keys are strictly algorithm-pinned (RFC 8725). Optional scopes are `blood.write` and `blood.guidance`, only when that client's configured ceiling allows them. Unknown, wildcard, duplicate, write-only, and escalated scopes fail closed. Missing client `scopes` default to read-only. Lifetime must be ≤ 15 minutes.
 
 Revocation: `revoked.txt` holds SHA-256 hex of JTIs, one per line. Malformed lines fail closed. Disable a client without restart by adding `ClientA` or `ClientB` to `disabled.txt`.
+
+Set both `BLOOD_MCP_TLS_CERT` and `BLOOD_MCP_TLS_KEY` (mode-`0600` absolute paths) to serve direct TLS 1.3 via `tls.awslc` on loopback TCP (fails closed if only one is set; `BLOOD_MCP_UNIX` remains a private plaintext Unix socket for the Iroh adapter).
 
 ```sh
 ./blood-mcp http /path/to/new-private-state --port 8716

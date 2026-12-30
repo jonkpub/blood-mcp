@@ -95,7 +95,7 @@ pub fn verify_ed25519_wake_intent(
     server_id: str,
     expected_checkpoint: u64,
     now_s: u64,
-) -> str needs { Native } fails { Rejected } {
+) -> str needs { crypto.Crypto, Native } fails { Rejected } {
     let i = signed.intent.clone()
     require(is_lower_hex_n(i.session, 32), "invalid session id")?
     require(is_lower_hex_n(i.operation, 32), "invalid operation id")?
@@ -119,30 +119,27 @@ pub fn verify_ed25519_wake_intent(
     let sig_bytes = hex_decode_exact(signed.signature, 64)?
     let msg = wake_intent_message(i)
     require(
-        Native.ed25519_verify(pub_bytes.view_of(), msg.view_of(), sig_bytes.view_of()) == 1,
+        awslc_ed25519_verify(pub_bytes.view_of(), msg.view_of(), sig_bytes.view_of()),
         "ed25519 signature verification failed",
     )?
     sha256_hex(msg.view_of())?
 }
 
-/// Generates a fresh Ed25519 keypair via OpenSSL 3 and returns `(seed_hex64, pub_hex64)`.
-/// Intended for isolated synthetic tests only.
-pub fn ed25519_keygen_hex() -> (str, str) needs { Native } fails { Rejected } {
+/// Generates a fresh Ed25519 keypair via `Native.rand_bytes` + `crypto.Crypto` and returns
+/// `(seed_hex64, pub_hex64)`. Intended for isolated synthetic tests only.
+pub fn ed25519_keygen_hex() -> (str, str) needs { crypto.Crypto, Native } fails { Rejected } {
     let seed = std.bytes.Bytes.zeroed(32)
-    let pubk = std.bytes.Bytes.zeroed(32)
     let seed_sl = seed.slice_mut(0, 32)
-    let pub_sl = pubk.slice_mut(0, 32)
-    require(Native.ed25519_keygen(mut seed_sl, mut pub_sl) == 0, "ed25519 keygen failed")?
-    (hex_of(seed_sl), hex_of(pub_sl))
+    require(Native.rand_bytes(mut seed_sl) == 0, "ed25519 keygen failed")?
+    let pubk = awslc_ed25519_public_key(seed_sl)?
+    (hex_of(seed_sl), hex_of(pubk))
 }
 
-/// Signs a `WakeIntent` using a 64-hex Ed25519 seed via OpenSSL 3.
+/// Signs a `WakeIntent` using a 64-hex Ed25519 seed via `crypto.Crypto`.
 /// Intended for isolated synthetic tests only.
-pub fn ed25519_sign_wake_intent(intent: WakeIntent, seed_hex: str) -> str needs { Native } fails { Rejected } {
+pub fn ed25519_sign_wake_intent(intent: WakeIntent, seed_hex: str) -> str needs { crypto.Crypto } fails { Rejected } {
     let seed = hex_decode_exact(seed_hex, 32)?
     let msg = wake_intent_message(intent)
-    let sig = std.bytes.Bytes.zeroed(64)
-    let sig_sl = sig.slice_mut(0, 64)
-    require(Native.ed25519_sign(seed.view_of(), msg.view_of(), mut sig_sl) == 64, "ed25519 sign failed")?
-    hex_of(sig_sl)
+    let sig = awslc_ed25519_sign(seed.view_of(), msg.view_of())?
+    hex_of(sig)
 }

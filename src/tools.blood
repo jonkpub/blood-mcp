@@ -67,7 +67,7 @@ struct PathRev { path: str, revision: str = "" }
 @std.Json(deny_unknown_fields)
 struct CallerArgs { name: str, path: str, revision: str = "" }
 
-pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
+pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { crypto.Crypto, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     require(tool_allowed(rt.principal, name), "permission denied")?
     // Operations whose result is not projected by path are restricted to full project access.
     if rt.principal.read_prefixes.len() > 0 || rt.principal.write_prefixes.len() > 0 {
@@ -86,7 +86,7 @@ pub fn dispatch_tool(mut rt: Runtime, name: str, arguments_raw: str) -> str need
     result
 }
 
-priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
+priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str needs { crypto.Crypto, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     audit_event(mut rt.audit, rt.store, identity_json(rt.principal.identity.kind, rt.principal.identity.subject, rt.principal.identity.client_id, rt.principal.identity.label), name, "intent")?
     let outcome = try { dispatch_inner(mut rt, name, arguments_raw)? } catch {
         err => {
@@ -98,7 +98,7 @@ priv fn dispatch_locked(mut rt: Runtime, name: str, arguments_raw: str) -> str n
     outcome
 }
 
-priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
+priv fn dispatch_inner(mut rt: Runtime, name: str, raw: str) -> str needs { crypto.Crypto, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
     let label = rt.principal.identity.label.clone()
     if name == "projects" {
         let _ = std.json.decode<EmptyArgs>(raw) catch { _ => fail reject("invalid request") }

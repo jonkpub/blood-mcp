@@ -54,12 +54,12 @@ priv fn test_mesh_fixture() -> (str, MeshCoordinator, str, str, str, str) needs 
     (dir, coord, p1_hash, p1_priv, p2_hash, p2_priv)
 }
 
-priv fn signed_raw(env: MeshEnvelope, priv_pem: str) -> str needs { Native } fails { Rejected } {
+priv fn signed_raw(env: MeshEnvelope, priv_pem: str) -> str needs { crypto.Crypto, Native } fails { Rejected } {
     let signed = mesh_sign_request(env, priv_pem)?
     std.json.encode(signed)
 }
 
-priv fn dispatch_err(coord: MeshCoordinator, raw: str, now_s: i64) -> str needs { Native, std.sys.Clock } {
+priv fn dispatch_err(coord: MeshCoordinator, raw: str, now_s: i64) -> str needs { crypto.Crypto, Native, std.sys.Clock } {
     let _ = mesh_dispatch_raw(coord, raw, now_s) catch {
         err => return err.message
     }
@@ -78,7 +78,7 @@ priv fn verify_ready_step(
     cp_dig: str,
     rev_dig: str,
     proof_tag: str,
-) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+) -> MeshStepResult needs { crypto.Crypto, Native, std.sys.Clock } fails { Rejected } {
     let st = mesh_wake(coord.db)?
     let proof = test_hex64(proof_tag)?
     let raw = signed_raw(MeshEnvelope {
@@ -104,7 +104,7 @@ priv fn verify_ready_step(
 }
 
 test "mesh crash between execution and receipt recovers cleanly with checkpoint and tail replay" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (dir, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_000_100
     let rev = test_hex64("rev-synthetic-1") catch { e => fail e }
@@ -208,7 +208,7 @@ test "mesh crash between execution and receipt recovers cleanly with checkpoint 
 }
 
 test "mesh rejects exact nonce replay, returns idempotent receipt on retry, and blocks conflicting reuse" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_000_200
     let rev = test_hex64("rev-2") catch { e => fail e }
@@ -310,7 +310,7 @@ test "mesh rejects exact nonce replay, returns idempotent receipt on retry, and 
 }
 
 test "mesh enforces fencing epoch across lease expiry and rejects stale holder completion" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (_, coord, p1_hash, p1_priv, p2_hash, p2_priv) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_000_300
     let rev = test_hex64("rev-3") catch { e => fail e }
@@ -412,7 +412,7 @@ test "mesh enforces fencing epoch across lease expiry and rejects stale holder c
 }
 
 test "mesh enforces RS256 authorization, scope, revocation, no heartbeat, and PsychoScript metadata opacity" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (_, coord, p1_hash, p1_priv, p2_hash, p2_priv) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_000_400
 
@@ -517,7 +517,7 @@ test "mesh enforces RS256 authorization, scope, revocation, no heartbeat, and Ps
 }
 
 test "mesh cancellation, checkpoint layout fallback, and native alarm calculation" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_000_500
     let rev = test_hex64("rev-5") catch { e => fail e }
@@ -608,7 +608,7 @@ test "mesh cancellation, checkpoint layout fallback, and native alarm calculatio
 }
 
 test "mesh never treats spawn or wake receipt as readiness, enforces 15s cooldown, and requires separate local observation at ack_checkpoint" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_000_600
     let sess = "11112222333344445555666677778888"
@@ -979,7 +979,7 @@ test "mesh never treats spawn or wake receipt as readiness, enforces 15s cooldow
 }
 
 test "mesh both worker and launcher absent yields unavailable; terminated rejects ping and requires authorized provider_restart_ack plus readiness read" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (_, coord, p1_hash, p1_priv, p2_hash, p2_priv) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_000_800
     let old_sess = "00001111222233334444555566667777"
@@ -1150,7 +1150,7 @@ priv fn run_settled_op(
     req_dig: str,
     rcpt_dig: str,
     now_s: i64,
-) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+) -> MeshStepResult needs { crypto.Crypto, Native, std.sys.Clock } fails { Rejected } {
     let n1 = nonce_prefix.clone()
     n1.push("1")
     let n2 = nonce_prefix.clone()
@@ -1198,7 +1198,7 @@ priv fn run_settled_op(
 }
 
 test "mesh_compact atomically checkpoints, prunes old events and expired nonces, preserves monotonic seq and receipts, and paginates wake" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_010_000
     let rev = test_hex64("rev-compact-1") catch { e => fail e }
@@ -1327,7 +1327,7 @@ test "mesh_compact atomically checkpoints, prunes old events and expired nonces,
 }
 
 test "mesh_wake fails closed on incompatible checkpoint after compaction and handles large checkpoint payloads" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (_, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_020_000
     let rev = test_hex64("rev-large-cp") catch { e => fail e }

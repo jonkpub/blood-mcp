@@ -1,6 +1,6 @@
 namespace blood_mcp
 
-pub fn run_e2e(root: str, bin: str, iroh: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc, Native } {
+pub fn run_e2e(root: str, bin: str, iroh: str) -> u8 needs { crypto.Crypto, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.os.Libc, Native } {
     let state = std.os.temp_dir(std.sys.temp_dir(), "blood-e2e") catch { _ => return fail_msg("temp dir") }
     let _ = Native.chmod(std.bytes.of_str(state), 0o700)
     if setup_state(state, root, bin) != 0 { return 1 }
@@ -516,7 +516,7 @@ priv fn read_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } {
     buf.to_str() ?? ""
 }
 
-priv fn audit_verify_state(state: str, root: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+priv fn audit_verify_state(state: str, root: str) -> str needs { crypto.Crypto, std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
     let store = open_store(state, root, false)?
     audit_verify(store, join_path(state, "audit.jsonl"))?
 }

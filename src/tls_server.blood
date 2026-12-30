@@ -1,0 +1,446 @@
+namespace blood_mcp
+
+@derive(Eq, Show)
+pub struct TlsCertPaths {
+    pub cert_path: str
+    pub key_path: str
+}
+
+priv const TLS_MAX_CERT_PEM_BYTES: u64 = 65_536
+priv const TLS_MAX_HS_RX_BYTES: u64 = 65_536
+priv const TLS_MAX_RECORD_OVERHEAD: u64 = 32_768
+priv const TLS_NET_RECV_CHUNK: u64 = 16_384
+priv const TLS_WRITE_MAX_SPINS: u64 = 10_000
+priv const TLS_POLL_SLEEP_NS: i64 = 1_000_000
+
+priv fn tls_path_ok(p: str) -> bool {
+    if p.len() == 0 || p.len() > 4_096 { return false }
+    if !p.starts_with("/") { return false }
+    if p.contains("..") { return false }
+    for c in p.chars() {
+        let u: u32 = c
+        if u < 0x20 || u == 0x7f || (u >= 0x80 && u <= 0x9f) { return false }
+    }
+    true
+}
+
+pub fn tls_strip_port(host: str) -> str {
+    if host.len() == 0 { return "" }
+    if host.starts_with("[") {
+        let close = host.find("]") catch { _ => return host.clone() }
+        if close > 1 {
+            return host[1..close].clone()
+        }
+        return host.clone()
+    }
+    let colons: u64 = 0
+    let first_colon: u64 = 0
+    let i: u64 = 0
+    let raw: [u8] = host
+    while i < raw.len() {
+        if raw[i] == ':' {
+            if colons == 0 { first_colon = i }
+            colons += 1
+        }
+        i += 1
+    }
+    if colons == 1 {
+        return host[0..first_colon].clone()
+    }
+    host.clone()
+}
+
+pub fn tls_env_config() -> Option<TlsCertPaths> needs { std.sys.Env } fails { Rejected } {
+    let cert_opt = std.sys.Env.var_bytes("BLOOD_MCP_TLS_CERT")
+    let key_opt = std.sys.Env.var_bytes("BLOOD_MCP_TLS_KEY")
+    match (move cert_opt, move key_opt) {
+        (.None, .None) => .None
+        (.Some(_), .None) | (.None, .Some(_)) => fail reject("incomplete tls configuration")
+        (.Some(cert_b), .Some(key_b)) => {
+            let cert_path = bytes_to_str(cert_b)?
+            let key_path = bytes_to_str(key_b)?
+            require(tls_path_ok(cert_path), "invalid tls cert path")?
+            require(tls_path_ok(key_path), "invalid tls key path")?
+            .Some(TlsCertPaths { cert_path, key_path })
+        }
+    }
+}
+
+pub fn tls_open_server_from_files(
+    cert_path: str,
+    key_path: str,
+    server_name: str,
+) -> tls.Server needs { tls.Tls, std.sys.Fs, Native } fails { Rejected } {
+    require(tls_path_ok(cert_path), "invalid tls cert path")?
+    require(tls_path_ok(key_path), "invalid tls key path")?
+    let cert_pem = read_private(cert_path, TLS_MAX_CERT_PEM_BYTES)?
+    let key_pem = read_private(key_path, TLS_MAX_CERT_PEM_BYTES)?
+    defer key_pem.zeroize()
+
+    let sni = tls_strip_port(server_name)
+    let names: Vec<str> = if sni.len() == 0 {
+        []
+    } else {
+        match (try tls.ServerName.parse(sni)) {
+            .Ok(.Dns { name }) => [name]
+            .Ok(.Ip4 { .. }) | .Ok(.Ip6 { .. }) => []
+            .Err(_) => {
+                if sni.starts_with("*.") {
+                    [sni]
+                } else {
+                    fail reject("invalid tls server name")
+                }
+            }
+        }
+    }
+
+    let identity = tls.ServerIdentity.from_pem(
+        cert_pem.view_of(),
+        key_pem.view_of(),
+        move names,
+    ) catch {
+        _ => fail reject("invalid tls identity")
+    }
+    let cfg = tls.ServerConfig {
+        identities: [move identity],
+        fallback: .Some(0),
+        alpn: ["http/1.1"],
+        suites: [],
+        groups: [],
+    }
+    tls.Tls.open_server(move cfg) catch {
+        _ => fail reject("tls server unavailable")
+    }
+}
+
+pub fn tls_write_all(sock: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { Rejected } {
+    if bytes.len() == 0 { return }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(bytes)
+    let sent: u64 = 0
+    let spins: u64 = 0
+    while sent < buf.len() {
+        let n = try {
+            std.sys.Net.send_from(sock, buf, sent)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    spins += 1
+                    if spins > TLS_WRITE_MAX_SPINS {
+                        fail reject("tls write would block")
+                    }
+                    continue
+                }
+                fail reject("tls write failed")
+            }
+        }
+        if n == 0 {
+            fail reject("tls write eof")
+        }
+        sent += n
+        spins = 0
+    }
+}
+
+priv fn tls_recv_chunk(
+    sock: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock } fails { Rejected } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail reject("tls read timeout")
+        }
+        into.clear()
+        let res = try std.sys.Net.recv_upto(sock, mut into, max_bytes)
+        match res {
+            .Ok(n) => return n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        fail reject("tls read timeout")
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: TLS_POLL_SLEEP_NS })
+                    continue
+                }
+                fail reject("tls socket read failed")
+            }
+        }
+    }
+}
+
+priv fn tls_ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a[i]
+        let y = b[i]
+        let lx = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tls_parse_content_length(raw: [u8], max_bytes: u64) -> u64 fails { Rejected } {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end && (raw[start] == ' ' || raw[start] == '\t') {
+        start += 1
+    }
+    while end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t') {
+        end -= 1
+    }
+    require(start < end, "invalid content-length")?
+    let acc: u64 = 0
+    let i = start
+    while i < end {
+        let ch = raw[i]
+        require(ch >= '0' && ch <= '9', "invalid content-length")?
+        let digit = (ch - '0').to_u64()
+        if acc > max_bytes / 10 {
+            fail reject("http request too large")
+        }
+        let next = acc * 10
+        if digit > max_bytes - next {
+            fail reject("http request too large")
+        }
+        acc = next + digit
+        i += 1
+    }
+    acc
+}
+
+priv fn tls_http_request_complete(plain: [u8], max_bytes: u64) -> Option<u64> fails { Rejected } {
+    if plain.len() > max_bytes {
+        fail reject("http request too large")
+    }
+    let end_opt: Option<u64> = .None
+    let i: u64 = 0
+    while i + 3 < plain.len() {
+        if plain[i] == '\r' && plain[i + 1] == '\n' && plain[i + 2] == '\r' && plain[i + 3] == '\n' {
+            end_opt = .Some(i + 4)
+            break
+        }
+        i += 1
+    }
+    let .Some(head_end) = end_opt else {
+        if plain.len() >= max_bytes {
+            fail reject("http request too large")
+        }
+        return .None
+    }
+    let hdr_end = head_end - 4
+    let line_start: u64 = 0
+    let line_idx: u64 = 0
+    let has_cl = false
+    let content_len: u64 = 0
+    while line_start <= hdr_end {
+        let line_end = line_start
+        while line_end < hdr_end {
+            if line_end + 1 < hdr_end && plain[line_end] == '\r' && plain[line_end + 1] == '\n' {
+                break
+            }
+            line_end += 1
+        }
+        if line_idx > 0 && line_end > line_start {
+            let line = plain[line_start..line_end]
+            let colon_opt: Option<u64> = .None
+            let ci: u64 = 0
+            while ci < line.len() {
+                if line[ci] == ':' {
+                    colon_opt = .Some(ci)
+                    break
+                }
+                ci += 1
+            }
+            let .Some(colon) = colon_opt else {
+                fail reject("malformed http header")
+            }
+            let name = line[0..colon]
+            if tls_ascii_eq_ignore_case(name, b"transfer-encoding") {
+                fail reject("unsupported transfer-encoding")
+            }
+            if tls_ascii_eq_ignore_case(name, b"content-length") {
+                require(!has_cl, "duplicate content-length")?
+                has_cl = true
+                content_len = tls_parse_content_length(line[colon + 1..line.len()], max_bytes)?
+            }
+        }
+        line_idx += 1
+        if line_end >= hdr_end { break }
+        line_start = line_end + 2
+    }
+    if content_len > max_bytes || head_end > max_bytes - content_len {
+        fail reject("http request too large")
+    }
+    let total = head_end + content_len
+    if plain.len() >= total {
+        .Some(total)
+    } else {
+        .None
+    }
+}
+
+priv fn tls_drive_accept_and_read(
+    conn: tls.Conn,
+    sock: std.os.Fd,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> std.bytes.Bytes needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { Rejected } {
+    require(max_bytes > 0, "http request too large")?
+    let rx: Vec<u8> = []
+    let tx: Vec<u8> = []
+    let plain: Vec<u8> = []
+    let net_buf = std.bytes.Bytes.new()
+
+    // Phase 1: Drive TLS 1.3 handshake until ServerEstablished.
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail reject("tls handshake timeout")
+        }
+        let step = tls.Tls.step(conn, mut rx, mut tx) catch {
+            _ => {
+                if !tx.is_empty() {
+                    let _ = try { tls_write_all(sock, tx.view_of())?; () } catch { _ => () }
+                }
+                fail reject("tls handshake failed")
+            }
+        }
+        if !tx.is_empty() {
+            tls_write_all(sock, tx.view_of())?
+            tx.clear()
+        }
+        match step {
+            .ServerEstablished { .. } => break
+            .NeedMore => {
+                if rx.len() >= TLS_MAX_HS_RX_BYTES {
+                    fail reject("tls handshake buffer exceeded")
+                }
+                let n = tls_recv_chunk(sock, mut net_buf, TLS_NET_RECV_CHUNK, deadline_ns)?
+                if n == 0 {
+                    fail reject("tls handshake eof")
+                }
+                rx.push_bytes(net_buf.view_of())
+            }
+            .Established { .. } => fail reject("unexpected tls client state")
+        }
+    }
+
+    // Phase 2: Decrypt HTTP/1.1 request records until \r\n\r\n + Content-Length body.
+    let rx_cap = if max_bytes <= std.u64.MAX - TLS_MAX_RECORD_OVERHEAD {
+        max_bytes + TLS_MAX_RECORD_OVERHEAD
+    } else {
+        std.u64.MAX
+    }
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail reject("tls read timeout")
+        }
+        let opened = tls.Tls.open_record(conn, mut rx, mut plain, mut tx) catch {
+            _ => {
+                if !tx.is_empty() {
+                    let _ = try { tls_write_all(sock, tx.view_of())?; () } catch { _ => () }
+                }
+                fail reject("tls record failed")
+            }
+        }
+        if !tx.is_empty() {
+            tls_write_all(sock, tx.view_of())?
+            tx.clear()
+        }
+        if tls_http_request_complete(plain.view_of(), max_bytes)? is .Some(total) {
+            if plain.len() > total {
+                plain.truncate(total)
+            }
+            return std.bytes.Bytes.from_vec(move plain)
+        }
+        match opened {
+            .Data | .Handled => ()
+            .NeedMore => {
+                if rx.len() >= rx_cap {
+                    fail reject("tls rx buffer exceeded")
+                }
+                let n = tls_recv_chunk(sock, mut net_buf, TLS_NET_RECV_CHUNK, deadline_ns)?
+                if n == 0 {
+                    fail reject("tls unexpected eof")
+                }
+                rx.push_bytes(net_buf.view_of())
+            }
+            .PeerClosed => fail reject("tls peer closed")
+        }
+    }
+}
+
+pub fn tls_accept_and_read_http(
+    server: tls.Server,
+    sock: std.os.Fd,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> (tls.Conn, std.bytes.Bytes) needs { tls.Tls, std.sys.Net, std.sys.Clock, Native } fails { Rejected } {
+    let seed_buf = std.bytes.Bytes.zeroed(32)
+    let seed_slice = seed_buf.slice_mut(0, 32)
+    require(Native.rand_bytes(mut seed_slice) == 0, "tls rng failed")?
+    let seed: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        seed[i] = seed_slice[i]
+        i += 1
+    }
+    let conn = tls.Tls.accept(server, seed) catch {
+        _ => fail reject("tls accept failed")
+    }
+    let res: Result<std.bytes.Bytes, Rejected> = try {
+        .Ok(tls_drive_accept_and_read(conn, sock, max_bytes, deadline_ns)?)
+    } catch {
+        err => .Err(err)
+    }
+    match move res {
+        .Ok(plain) => (move conn, plain)
+        .Err(err) => {
+            tls.Tls.close(move conn)
+            fail err
+        }
+    }
+}
+
+pub fn tls_write_response_and_close(
+    move conn: tls.Conn,
+    sock: std.os.Fd,
+    head: [u8],
+    body: [u8],
+) needs { tls.Tls, std.sys.Net } {
+    let tx: Vec<u8> = []
+    let sealed = try {
+        tls.Tls.seal_pair(conn, head, body, mut tx)?
+        true
+    } catch {
+        _ => false
+    }
+    if !sealed {
+        tls.Tls.close(move conn)
+        return
+    }
+    let wrote = try {
+        tls_write_all(sock, tx.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    tx.clear()
+    if !wrote {
+        tls.Tls.close(move conn)
+        return
+    }
+    let _ = tls.Tls.close_notify(move conn, mut tx)
+    if !tx.is_empty() {
+        let _ = try {
+            tls_write_all(sock, tx.view_of())?
+            ()
+        } catch {
+            _ => ()
+        }
+    }
+}

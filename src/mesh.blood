@@ -453,7 +453,10 @@ priv fn mesh_b64url_decode(s: str) -> std.bytes.Bytes fails { Rejected } {
     out
 }
 
-pub fn mesh_sign_request(env: MeshEnvelope, priv_pem: str) -> MeshEnvelope needs { Native } fails { Rejected } {
+pub fn mesh_sign_request(env: MeshEnvelope, priv_pem: str) -> MeshEnvelope needs { Native, crypto.Crypto } fails { Rejected } {
+    if eddsa_is_key_spec(priv_pem) {
+        return mesh_sign_request_ed25519(env, priv_pem)?
+    }
     let out = env.clone()
     let msg = mesh_canonical_request(out.clone())
     let sig = std.bytes.Bytes.zeroed(512)
@@ -464,14 +467,20 @@ pub fn mesh_sign_request(env: MeshEnvelope, priv_pem: str) -> MeshEnvelope needs
     out
 }
 
-pub fn mesh_verify_receipt(receipt: MeshReceipt, coord_pub_pem: str) -> bool needs { Native } fails { Rejected } {
+pub fn mesh_verify_receipt(receipt: MeshReceipt, coord_pub_pem: str) -> bool needs { Native, crypto.Crypto } fails { Rejected } {
     require(receipt.sig_b64url.len() >= 32 && receipt.sig_b64url.len() <= 1024, "invalid receipt signature")?
+    if eddsa_is_key_spec(coord_pub_pem) {
+        return mesh_verify_receipt_ed25519(receipt, coord_pub_pem)
+    }
     let sig = mesh_b64url_decode(receipt.sig_b64url) catch { _ => return false }
     let msg = mesh_canonical_receipt(receipt.body.clone())
     Native.rs256_verify(std.bytes.of_str(coord_pub_pem), std.bytes.of_str(msg), sig.view_of()) == 1
 }
 
-priv fn mesh_sign_receipt(body: MeshReceiptBody, coord_priv_pem: str) -> MeshReceipt needs { Native } fails { Rejected } {
+priv fn mesh_sign_receipt(body: MeshReceiptBody, coord_priv_pem: str) -> MeshReceipt needs { Native, crypto.Crypto } fails { Rejected } {
+    if eddsa_is_key_spec(coord_priv_pem) {
+        return mesh_sign_receipt_ed25519(body, coord_priv_pem)?
+    }
     let msg = mesh_canonical_receipt(body.clone())
     let sig = std.bytes.Bytes.zeroed(512)
     let slice = sig.slice_mut(0, 512)
@@ -751,6 +760,15 @@ pub fn mesh_next_alarm_ms(st: MeshState, now_s: i64) -> i64 {
     earliest_s * 1000
 }
 
+priv fn mesh_validate_pubkey(pub_spec: str, err_msg: str) needs { Native } fails { Rejected } {
+    if eddsa_is_key_spec(pub_spec) {
+        let pk = eddsa_parse_hex32(pub_spec) catch { _ => fail reject(err_msg) }
+        require(ed25519_pubkey_valid(pk), err_msg)?
+    } else {
+        require(Native.rsa_bits(std.bytes.of_str(pub_spec)) >= 2048, err_msg)?
+    }
+}
+
 pub fn mesh_open(
     db_path: str,
     resource: str,
@@ -760,10 +778,10 @@ pub fn mesh_open(
     principals: Vec<MeshPrincipalReg>,
     policy: MeshPolicy,
 ) -> MeshCoordinator needs { Native } fails { Rejected } {
-    require(Native.rsa_bits(std.bytes.of_str(coord_pub_pem)) >= 2048, "invalid coordinator public key")?
+    mesh_validate_pubkey(coord_pub_pem, "invalid coordinator public key")?
     for p in principals {
         require(is_hex64(p.principal_hash), "invalid principal hash")?
-        require(Native.rsa_bits(std.bytes.of_str(p.public_pem)) >= 2048, "invalid principal key")?
+        mesh_validate_pubkey(p.public_pem, "invalid principal key")?
     }
     let db = Native.sqlite_open(std.bytes.of_str(db_path))
     require(db != 0, "mesh database unavailable")?
@@ -1019,13 +1037,13 @@ priv fn mesh_result(
 /// Then executes nonce consumption, lazy lease expiry, #11 wake delivery budget (5/120s, 15s
 /// cooldown, null retry hint stop), fencing-epoch validation, readiness proof verification,
 /// and idempotent receipt persistence atomically in one `BEGIN IMMEDIATE ... COMMIT` transaction.
-pub fn mesh_dispatch_raw(coord: MeshCoordinator, raw_json: str, now_s: i64) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+pub fn mesh_dispatch_raw(coord: MeshCoordinator, raw_json: str, now_s: i64) -> MeshStepResult needs { Native, std.sys.Clock, crypto.Crypto } fails { Rejected } {
     // 1. Confined PsychoScript 0.21.0 opacity & schema boundary check (fail-closed)
     // No wire observation capability.
     mesh_dispatch_checked(coord, raw_json, now_s, "", "")?
 }
 
-priv fn mesh_dispatch_checked(coord: MeshCoordinator, raw_json: str, now_s: i64, observed_proof: str, observed_revision: str) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+priv fn mesh_dispatch_checked(coord: MeshCoordinator, raw_json: str, now_s: i64, observed_proof: str, observed_revision: str) -> MeshStepResult needs { Native, std.sys.Clock, crypto.Crypto } fails { Rejected } {
     require(raw_json.len() <= 4096, "envelope size out of bounds")?
     let _ = mesh_policy_check_raw(coord.policy, raw_json)?
     let env = std.json.decode<MeshEnvelope>(raw_json) catch { _ => fail reject("malformed envelope") }
@@ -1047,11 +1065,15 @@ priv fn mesh_dispatch_checked(coord: MeshCoordinator, raw_json: str, now_s: i64,
     require(env.expires_at > env.issued_at && (env.expires_at - env.issued_at) <= max_ttl, "invalid envelope ttl")?
     require(env.issued_at <= now_s + MESH_MAX_CLOCK_SKEW_S && env.expires_at > now_s, "stale or future envelope")?
 
-    // 4. OpenSSL 3 RS256 cryptographic verification over canonical payload
+    // 4. Cryptographic verification over canonical payload (Ed25519 or OpenSSL 3 RS256, pinned by registered key)
     require(env.sig_b64url.len() >= 32, "missing signature")?
-    let sig_bytes = mesh_b64url_decode(env.sig_b64url) catch { _ => fail reject("invalid signature") }
     let canonical = mesh_canonical_request(env.clone())
-    require(Native.rs256_verify(std.bytes.of_str(reg.public_pem), std.bytes.of_str(canonical), sig_bytes.view_of()) == 1, "signature verification failed")?
+    if eddsa_is_key_spec(reg.public_pem) {
+        require(mesh_verify_sig_ed25519(reg.public_pem, canonical, env.sig_b64url), "signature verification failed")?
+    } else {
+        let sig_bytes = mesh_b64url_decode(env.sig_b64url) catch { _ => fail reject("invalid signature") }
+        require(Native.rs256_verify(std.bytes.of_str(reg.public_pem), std.bytes.of_str(canonical), sig_bytes.view_of()) == 1, "signature verification failed")?
+    }
 
     // 5. Single atomic SQLite transaction: consume nonce + lazy lease expire + fenced transition
     sqlite_exec(coord.db, "BEGIN IMMEDIATE", "[]")?
@@ -1076,7 +1098,7 @@ priv fn mesh_dispatch_checked(coord: MeshCoordinator, raw_json: str, now_s: i64,
     res
 }
 
-priv fn mesh_dispatch_tx(coord: MeshCoordinator, env: MeshEnvelope, now_s: i64, observed_proof: str, observed_revision: str) -> MeshStepResult needs { Native, std.sys.Clock } fails { Rejected } {
+priv fn mesh_dispatch_tx(coord: MeshCoordinator, env: MeshEnvelope, now_s: i64, observed_proof: str, observed_revision: str) -> MeshStepResult needs { Native, std.sys.Clock, crypto.Crypto } fails { Rejected } {
     if coord.binding.len() > 0 {
         mesh_gate_bind(coord.db, coord.binding, env.clone())?
         require(wall_seconds() < env.expires_at, "expired in queue")?

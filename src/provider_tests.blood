@@ -84,7 +84,7 @@ priv fn expected_receipt_digest(
 }
 
 test "provider lifecycle recovers terminated session via one-shot permit, local restart, signed ack, and readiness read" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (dir, coord, p1_hash, p1_priv, p2_hash, p2_priv) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_100_000
     let old_sess = "10101010101010101010101010101010"
@@ -274,7 +274,7 @@ test "provider lifecycle recovers terminated session via one-shot permit, local 
 }
 
 test "provider lifecycle recovers unavailable (worker_present=false, launcher_present=false) via restart ack and readiness read" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (dir, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
     let now: i64 = 1_700_200_000
     let old_sess = "30303030303030303030303030303030"
@@ -433,7 +433,7 @@ test "provider_docker_restart_args enforces hardening flags and rejects unsafe i
 }
 
 test "provider_validate_permit and provider_restart_local reject tampering, expiry, wrong checkpoint/session, non-0600 mode, and shell commands" {
-  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let rnd = std.bytes.Bytes.zeroed(8)
     let rnd_sl = rnd.slice_mut(0, 8)
     require(Native.rand_bytes(mut rnd_sl) == 0, "rand failed") catch { e => fail e }
