@@ -1,0 +1,142 @@
+namespace blood_mcp
+
+pub fn eddsa_is_key_spec(s: str) -> bool {
+    if !s.starts_with("ed25519:") { return false }
+    if s.len() != 72 { return false }
+    is_hex64(s[8..72])
+}
+
+pub fn eddsa_parse_hex32(spec: str) -> [u8; 32] fails { Rejected } {
+    let trimmed = spec.trim().clone()
+    let hex_part = if trimmed.starts_with("ed25519:") {
+        trimmed[8..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    require(hex_part.len() == 64, "invalid ed25519 key")?
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.enc.hex_decode(hex_part, mut out) catch { _ => fail reject("invalid ed25519 key") }
+    require(n == 32, "invalid ed25519 key")?
+    out
+}
+
+pub fn eddsa_sign_oauth_jwt(
+    seed_spec: str,
+    kid: str,
+    issuer: str,
+    audience: str,
+    subject: str,
+    client_id: str,
+    scope: str,
+    now_s: i64,
+    ttl_s: i64,
+) -> str needs { crypto.Crypto, Native } fails { Rejected } {
+    require(ttl_s > 0 && ttl_s <= 900, "invalid token ttl")?
+    require(now_s >= 0, "invalid issued_at")?
+    require(kid.len() > 0, "missing kid")?
+    require(issuer.len() > 0, "missing issuer")?
+    require(audience.len() > 0, "missing audience")?
+    require(subject.len() > 0, "missing subject")?
+    require(client_id.len() > 0, "missing client_id")?
+    require(scope.len() > 0, "missing scope")?
+
+    let seed = eddsa_parse_hex32(seed_spec)?
+    defer std.mem.volatile_zero(mut seed)
+
+    let rnd = std.bytes.Bytes.zeroed(16)
+    let rnd_sl = rnd.slice_mut(0, 16)
+    require(Native.rand_bytes(mut rnd_sl) == 0, "rng failed")?
+    let jti = hex_of(rnd_sl)
+
+    let sk = jwt.SigningKey.ed25519_seed(seed) catch { _ => fail reject("invalid ed25519 signing key") }
+    defer sk.wipe()
+
+    let header = jwt.Header {
+        alg: .EdDSA,
+        typ: .Some("at+jwt"),
+        cty: .None,
+        kid: .Some(kid.clone()),
+    }
+    let claims = JwtClaims {
+        iss: issuer.clone(),
+        aud: audience.clone(),
+        sub: subject.clone(),
+        client_id: client_id.clone(),
+        jti,
+        exp: now_s + ttl_s,
+        iat: now_s,
+        nbf: now_s,
+        scope: scope.clone(),
+    }
+    jwt.sign_typed(header, claims, sk) catch { _ => fail reject("eddsa jwt sign failed") }
+}
+
+pub fn eddsa_verify_oauth_jwt(
+    token: str,
+    pub_spec: str,
+    expected_issuer: str,
+    expected_audience: str,
+    now_s: i64,
+) -> JwtClaims needs { crypto.Crypto } fails { Rejected } {
+    require(token.len() > 0 && token.len() <= 8192, "unauthorized")?
+    let pk = eddsa_parse_hex32(pub_spec) catch { _ => fail reject("unauthorized") }
+    require(ed25519_pubkey_valid(pk), "unauthorized")?
+
+    let vk = jwt.VerifyingKey.ed25519_public(pk) catch { _ => fail reject("unauthorized") }
+    defer vk.wipe()
+
+    let validation = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
+        now: now_s,
+        leeway: 30,
+        require_exp: true,
+        require_iat: true,
+        require_sub: true,
+        require_jti: true,
+        reject_future_iat: true,
+        issuer: .Some(expected_issuer.clone()),
+        audience: .Some(expected_audience.clone()),
+        required_typ: .Some("at+jwt"),
+    }
+    let verified = jwt.verify_typed<JwtClaims>(token, vk, validation) catch { _ => fail reject("unauthorized") }
+    let claims = verified.payload
+    require(claims.exp > claims.iat && claims.exp - claims.iat <= 900, "unauthorized")?
+    require(claims.sub.len() > 0 && claims.jti.len() > 0, "unauthorized")?
+    require(claims.client_id.len() > 0 && claims.scope.len() > 0, "unauthorized")?
+    claims
+}
+
+pub fn mesh_sign_request_ed25519(env: MeshEnvelope, seed_spec: str) -> MeshEnvelope needs { crypto.Crypto } fails { Rejected } {
+    let seed = eddsa_parse_hex32(seed_spec)?
+    defer std.mem.volatile_zero(mut seed)
+    let out = env.clone()
+    let msg = mesh_canonical_request(out.clone())
+    let sig = awslc_ed25519_sign(seed, std.bytes.of_str(msg))?
+    out.sig_b64url = std.enc.base64_str(sig, .UrlNoPad)
+    out
+}
+
+pub fn mesh_verify_sig_ed25519(pub_spec: str, canonical_msg: str, sig_b64url: str) -> bool needs { crypto.Crypto } {
+    if sig_b64url.len() < 32 || sig_b64url.len() > 128 { return false }
+    let pk = eddsa_parse_hex32(pub_spec) catch { _ => return false }
+    if !ed25519_pubkey_valid(pk) { return false }
+    let sig = std.enc.base64_decode_vec_with(std.bytes.of_str(sig_b64url), .UrlNoPad, .Strict) catch { _ => return false }
+    if sig.len() != 64 { return false }
+    awslc_ed25519_verify(pk, std.bytes.of_str(canonical_msg), sig.view_of())
+}
+
+pub fn mesh_sign_receipt_ed25519(body: MeshReceiptBody, seed_spec: str) -> MeshReceipt needs { crypto.Crypto } fails { Rejected } {
+    let seed = eddsa_parse_hex32(seed_spec)?
+    defer std.mem.volatile_zero(mut seed)
+    let msg = mesh_canonical_receipt(body.clone())
+    let sig = awslc_ed25519_sign(seed, std.bytes.of_str(msg))?
+    MeshReceipt {
+        body: body.clone(),
+        sig_b64url: std.enc.base64_str(sig, .UrlNoPad),
+    }
+}
+
+pub fn mesh_verify_receipt_ed25519(receipt: MeshReceipt, pub_spec: str) -> bool needs { crypto.Crypto } {
+    let msg = mesh_canonical_receipt(receipt.body.clone())
+    mesh_verify_sig_ed25519(pub_spec, msg, receipt.sig_b64url)
+}

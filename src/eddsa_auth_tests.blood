@@ -1,0 +1,682 @@
+namespace blood_mcp
+
+priv fn eddsa_test_temp_dir(prefix: str) -> str needs { std.sys.Env, Native } fails { Rejected } {
+    let rnd = std.bytes.Bytes.zeroed(8)
+    let sl = rnd.slice_mut(0, 8)
+    require(Native.rand_bytes(mut sl) == 0, "rng failed")?
+    let name = prefix.clone()
+    name.push("-")
+    name.push(hex_of(sl))
+    let dir = join_path(std.sys.temp_dir(), name)
+    require(Native.mkdir_0700(std.bytes.of_str(dir)) == 0, "temp dir failed")?
+    require(Native.chmod(std.bytes.of_str(dir), 0o700) == 0, "temp dir chmod failed")?
+    dir
+}
+
+priv fn eddsa_test_cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+priv fn eddsa_test_write_private(path: str, content: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    std.sys.Fs.write_durable(path, std.bytes.of_str(content), .Stable) catch { _ => fail reject("write failed") }
+    require(Native.chmod(std.bytes.of_str(path), 0o600) == 0, "chmod failed")?
+}
+
+priv fn eddsa_test_gen_keypair() -> (str, str) needs { crypto.Crypto, Native } fails { Rejected } {
+    let seed = std.bytes.Bytes.zeroed(32)
+    let sl = seed.slice_mut(0, 32)
+    require(Native.rand_bytes(mut sl) == 0, "rng failed")?
+    let pk = awslc_ed25519_public_key(sl)?
+    let seed_spec = "ed25519:"
+    seed_spec.push(hex_of(sl))
+    let pub_spec = "ed25519:"
+    pub_spec.push(hex_of(pk))
+    std.mem.volatile_zero(mut sl)
+    (seed_spec, pub_spec)
+}
+
+priv fn eddsa_test_rsa_pair(dir: str, name: str) -> (str, str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let priv_path = join_path(dir, name.clone())
+    priv_path.push(".key")
+    let pub_path = join_path(dir, name)
+    pub_path.push(".pub")
+    require(Native.rsa_keygen(std.bytes.of_str(priv_path), std.bytes.of_str(pub_path)) == 0, "rsa keygen failed")?
+    let priv_raw = read_private(priv_path, 8192)?
+    let pub_raw = read_private(pub_path, 8192)?
+    (bytes_to_str(priv_raw)?, bytes_to_str(pub_raw)?)
+}
+
+priv fn eddsa_test_sign_custom_jwt(seed_spec: str, hdr_json: str, claims_json: str) -> str needs { crypto.Crypto } fails { Rejected } {
+    let seed = eddsa_parse_hex32(seed_spec)?
+    defer std.mem.volatile_zero(mut seed)
+    let hdr_b64 = std.enc.base64_str(std.bytes.of_str(hdr_json), .UrlNoPad)
+    let pay_b64 = std.enc.base64_str(std.bytes.of_str(claims_json), .UrlNoPad)
+    let msg = hdr_b64
+    msg.push(".")
+    msg.push(pay_b64)
+    let sig = awslc_ed25519_sign(seed, std.bytes.of_str(msg))?
+    let out = msg
+    out.push(".")
+    out.push(std.enc.base64_str(sig, .UrlNoPad))
+    out
+}
+
+priv fn eddsa_test_sign_hs256_jwt(secret: [u8], hdr_json: str, claims_json: str) -> str needs { crypto.Crypto } fails { Rejected } {
+    let hdr_b64 = std.enc.base64_str(std.bytes.of_str(hdr_json), .UrlNoPad)
+    let pay_b64 = std.enc.base64_str(std.bytes.of_str(claims_json), .UrlNoPad)
+    let msg = hdr_b64
+    msg.push(".")
+    msg.push(pay_b64)
+    let tag = crypto.hmac.sha256(secret, std.bytes.of_str(msg)) catch { _ => fail reject("hmac failed") }
+    let out = msg
+    out.push(".")
+    out.push(std.enc.base64_str(tag, .UrlNoPad))
+    out
+}
+
+priv fn eddsa_test_hex64(tag: str) -> str needs { Native } fails { Rejected } {
+    sha256_hex(std.bytes.of_str(tag))?
+}
+
+test "eddsa key spec parsing and small-order key validation" {
+  provide { crypto.awslc.Sys, crypto.awslc.Live, Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    let (seed_spec, pub_spec) = eddsa_test_gen_keypair() catch { e => fail e }
+    assert eddsa_is_key_spec(seed_spec.clone())
+    assert eddsa_is_key_spec(pub_spec.clone())
+    assert !eddsa_is_key_spec("not-ed25519")
+    assert !eddsa_is_key_spec("ed25519:abcd")
+    assert !eddsa_is_key_spec("ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+
+    let parsed = eddsa_parse_hex32("  ${pub_spec}\n") catch { e => fail e }
+    assert ed25519_pubkey_valid(parsed)
+    let raw_hex = pub_spec[8..72]
+    let parsed_raw = eddsa_parse_hex32(raw_hex) catch { e => fail e }
+    assert parsed_raw == parsed
+
+    let bad_parse = try { eddsa_parse_hex32("ed25519:zzzz")? }
+    assert bad_parse is .Err(_)
+
+    // Zero / identity / small-order keys fail ed25519_pubkey_valid
+    let zero_pk = "ed25519:0000000000000000000000000000000000000000000000000000000000000000"
+    let id_pk = "ed25519:0100000000000000000000000000000000000000000000000000000000000000"
+    let t8_pk = "ed25519:c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+    assert !ed25519_pubkey_valid(eddsa_parse_hex32(zero_pk) catch { e => fail e })
+    assert !ed25519_pubkey_valid(eddsa_parse_hex32(id_pk) catch { e => fail e })
+    assert !ed25519_pubkey_valid(eddsa_parse_hex32(t8_pk) catch { e => fail e })
+  }
+}
+
+test "eddsa at+jwt issuance, verify_bearer round-trip, revocation, scope ceiling, and prefix enforcement" {
+  provide { crypto.awslc.Sys, crypto.awslc.Live, Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    let dir = eddsa_test_temp_dir("blood-eddsa-auth") catch { e => fail e }
+    defer eddsa_test_cleanup_dir(dir)
+
+    let (seed_spec, pub_spec) = eddsa_test_gen_keypair() catch { e => fail e }
+    let issuer = "https://issuer.eddsa.example.invalid/"
+    let audience = "https://mcp.eddsa.example.invalid/mcp"
+    let kid = "k-ed-1"
+
+    eddsa_test_write_private(join_path(dir, "ed25519.pub"), "${pub_spec}\n") catch { e => fail e }
+    eddsa_test_write_private(join_path(dir, "revoked.txt"), "") catch { e => fail e }
+    eddsa_test_write_private(join_path(dir, "disabled.txt"), "") catch { e => fail e }
+
+    let cfg = OauthFile {
+        issuer: issuer.clone(),
+        resource: audience.clone(),
+        clients: [
+            OauthClient {
+                label: "ClientA",
+                subject: "sub-ed-a",
+                client_id: "cid-ed-a",
+                role: "member",
+                disabled: false,
+                scopes: ["blood.read", "blood.write"],
+                read_prefixes: ["research/allowed/", "components/mod.blood"],
+                write_prefixes: ["research/allowed/"],
+            },
+            OauthClient {
+                label: "ClientB",
+                subject: "sub-ed-b",
+                client_id: "cid-ed-b",
+                role: "viewer",
+                disabled: false,
+                scopes: ["blood.read"],
+                read_prefixes: ["baseline/"],
+                write_prefixes: [],
+            },
+        ],
+        keys: [
+            OauthKey { kid: kid.clone(), pem: "ed25519.pub", alg: "EdDSA" },
+        ],
+    }
+    eddsa_test_write_private(join_path(dir, "oauth.json"), std.json.encode(cfg)) catch { e => fail e }
+
+    let auth = auth_load(dir) catch { e => fail e }
+    assert auth.default_pem == ""
+    assert auth.default_ed25519 == pub_spec
+
+    let now_s = wall_seconds()
+
+    // 1. Valid EdDSA at+jwt round-trip with read+write scopes and prefix enforcement
+    let tok_rw = eddsa_sign_oauth_jwt(
+        seed_spec.clone(),
+        kid.clone(),
+        issuer.clone(),
+        audience.clone(),
+        "sub-ed-a",
+        "cid-ed-a",
+        "blood.read blood.write",
+        now_s,
+        300,
+    ) catch { e => fail e }
+    let p_rw = verify_bearer(mut auth, dir, tok_rw.clone()) catch { e => fail e }
+    assert p_rw.identity.kind == "oauth"
+    assert p_rw.identity.subject == "sub-ed-a"
+    assert p_rw.identity.client_id == "cid-ed-a"
+    assert p_rw.identity.label == "ClientA"
+    assert has_scope(p_rw.scopes, "blood.read")
+    assert has_scope(p_rw.scopes, "blood.write")
+    assert !has_scope(p_rw.scopes, "blood.guidance")
+    assert tool_allowed(p_rw.clone(), "workspace_read")
+    assert tool_allowed(p_rw.clone(), "workspace_apply")
+    assert path_allowed(p_rw.clone(), "research/allowed/note.md", false)
+    assert path_allowed(p_rw.clone(), "components/mod.blood", false)
+    assert !path_allowed(p_rw.clone(), "research/secret/note.md", false)
+    assert path_allowed(p_rw.clone(), "research/allowed/note.md", true)
+    assert !path_allowed(p_rw.clone(), "components/mod.blood", true)
+
+    // 2. Missing kid falls back to default_ed25519
+    let no_kid_hdr = "{\"alg\":\"EdDSA\",\"typ\":\"at+jwt\"}"
+    let enc_iss = std.json.encode(issuer.clone())
+    let enc_aud = std.json.encode(audience.clone())
+    let no_kid_claims = "{\"iss\":${enc_iss},\"aud\":${enc_aud},\"sub\":\"sub-ed-a\",\"client_id\":\"cid-ed-a\",\"jti\":\"jti-nokid-1\",\"exp\":${now_s + 300},\"iat\":${now_s},\"scope\":\"blood.read\"}"
+    let tok_nokid = eddsa_test_sign_custom_jwt(seed_spec.clone(), no_kid_hdr, no_kid_claims) catch { e => fail e }
+    let p_nokid = verify_bearer(mut auth, dir, tok_nokid) catch { e => fail e }
+    assert p_nokid.identity.label == "ClientA"
+
+    // 3. Scope ceiling enforcement: ClientB only has blood.read
+    let over_scope_tok = eddsa_sign_oauth_jwt(
+        seed_spec.clone(),
+        kid.clone(),
+        issuer.clone(),
+        audience.clone(),
+        "sub-ed-b",
+        "cid-ed-b",
+        "blood.read blood.write",
+        now_s,
+        300,
+    ) catch { e => fail e }
+    let r_over = try { verify_bearer(mut auth, dir, over_scope_tok)? }
+    assert r_over is .Err(_)
+
+    // ClientB read-only succeeds and enforces baseline/ read_prefix and no write tools
+    let ro_tok = eddsa_sign_oauth_jwt(
+        seed_spec.clone(),
+        kid.clone(),
+        issuer.clone(),
+        audience.clone(),
+        "sub-ed-b",
+        "cid-ed-b",
+        "blood.read",
+        now_s,
+        300,
+    ) catch { e => fail e }
+    let p_ro = verify_bearer(mut auth, dir, ro_tok) catch { e => fail e }
+    assert tool_allowed(p_ro.clone(), "workspace_read")
+    assert !tool_allowed(p_ro.clone(), "workspace_apply")
+    assert path_allowed(p_ro.clone(), "baseline/README.md", false)
+    assert !path_allowed(p_ro.clone(), "research/allowed/note.md", false)
+
+    // 4. Revocation via revoked.txt rejects both verify_bearer and recheck_principal
+    eddsa_test_write_private(join_path(dir, "revoked.txt"), "${p_rw.jti_hash}\n") catch { e => fail e }
+    let r_rev = try { verify_bearer(mut auth, dir, tok_rw.clone())? }
+    assert r_rev is .Err(_)
+    let r_recheck = try { recheck_principal(mut auth, dir, p_rw)? }
+    assert r_recheck is .Err(_)
+    eddsa_test_write_private(join_path(dir, "revoked.txt"), "") catch { e => fail e }
+
+    // 5. Disabled client in disabled.txt fails closed
+    eddsa_test_write_private(join_path(dir, "disabled.txt"), "ClientA\n") catch { e => fail e }
+    let r_dis = try { verify_bearer(mut auth, dir, tok_rw)? }
+    assert r_dis is .Err(_)
+  }
+}
+
+test "cross-algorithm confusion, alg none, HS256, TTL > 900s, bad typ, and invalid pubkeys are rejected" {
+  provide { crypto.awslc.Sys, crypto.awslc.Live, Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    let dir = eddsa_test_temp_dir("blood-eddsa-confusion") catch { e => fail e }
+    defer eddsa_test_cleanup_dir(dir)
+
+    let (ed_seed, ed_pub) = eddsa_test_gen_keypair() catch { e => fail e }
+    let (rsa_priv, rsa_pub) = eddsa_test_rsa_pair(dir, "rsa") catch { e => fail e }
+    let issuer = "https://issuer.confuse.example.invalid/"
+    let audience = "https://mcp.confuse.example.invalid/mcp"
+    let now_s = wall_seconds()
+
+    eddsa_test_write_private(join_path(dir, "rsa.pub"), rsa_pub) catch { e => fail e }
+    eddsa_test_write_private(join_path(dir, "ed.pub"), ed_pub.clone()) catch { e => fail e }
+    eddsa_test_write_private(join_path(dir, "revoked.txt"), "") catch { e => fail e }
+    eddsa_test_write_private(join_path(dir, "disabled.txt"), "") catch { e => fail e }
+
+    let clients: Vec<OauthClient> = [
+        OauthClient {
+            label: "ClientA",
+            subject: "sub-a",
+            client_id: "cid-a",
+            role: "member",
+            disabled: false,
+            scopes: ["blood.read"],
+            read_prefixes: [],
+            write_prefixes: [],
+        },
+    ]
+
+    // Auth state 1: RS256-only key with kid "k-rsa"
+    let cfg_rsa = OauthFile {
+        issuer: issuer.clone(),
+        resource: audience.clone(),
+        clients: clients.clone(),
+        keys: [OauthKey { kid: "k-rsa", pem: "rsa.pub", alg: "RS256" }],
+    }
+    eddsa_test_write_private(join_path(dir, "oauth.json"), std.json.encode(cfg_rsa)) catch { e => fail e }
+    let auth_rsa = auth_load(dir) catch { e => fail e }
+
+    let enc_iss = std.json.encode(issuer.clone())
+    let enc_aud = std.json.encode(audience.clone())
+    let ed_tok_with_rsa_kid = eddsa_sign_oauth_jwt(
+        ed_seed.clone(), "k-rsa", issuer.clone(), audience.clone(), "sub-a", "cid-a", "blood.read", now_s, 300,
+    ) catch { e => fail e }
+    let ed_tok_nokid = eddsa_test_sign_custom_jwt(
+        ed_seed.clone(),
+        "{\"alg\":\"EdDSA\",\"typ\":\"at+jwt\"}",
+        "{\"iss\":${enc_iss},\"aud\":${enc_aud},\"sub\":\"sub-a\",\"client_id\":\"cid-a\",\"jti\":\"j1\",\"exp\":${now_s + 300},\"iat\":${now_s},\"scope\":\"blood.read\"}",
+    ) catch { e => fail e }
+    assert (try { verify_bearer(mut auth_rsa, dir, ed_tok_with_rsa_kid)? }) is .Err(_)
+    assert (try { verify_bearer(mut auth_rsa, dir, ed_tok_nokid)? }) is .Err(_)
+
+    // Auth state 2: EdDSA-only key with kid "k-ed"
+    let cfg_ed = OauthFile {
+        issuer: issuer.clone(),
+        resource: audience.clone(),
+        clients: clients.clone(),
+        keys: [OauthKey { kid: "k-ed", pem: "ed.pub", alg: "EdDSA" }],
+    }
+    eddsa_test_write_private(join_path(dir, "oauth.json"), std.json.encode(cfg_ed)) catch { e => fail e }
+    let auth_ed = auth_load(dir) catch { e => fail e }
+
+    // RS256 token (with k-ed kid and without kid) rejected by EdDSA auth state
+    let rsa_tok_with_ed_kid = staging_issue_rs256_jwt(
+        rsa_priv.clone(), "k-ed", issuer.clone(), audience.clone(), "sub-a", "cid-a", "blood.read", now_s, 300,
+    ) catch { e => fail e }
+    assert (try { verify_bearer(mut auth_ed, dir, rsa_tok_with_ed_kid)? }) is .Err(_)
+
+    // Both keys loaded: RS256 token signed with k-ed kid, and EdDSA token signed with k-rsa kid, both rejected!
+    let cfg_both = OauthFile {
+        issuer: issuer.clone(),
+        resource: audience.clone(),
+        clients: clients.clone(),
+        keys: [
+            OauthKey { kid: "k-rsa", pem: "rsa.pub", alg: "RS256" },
+            OauthKey { kid: "k-ed", pem: "ed.pub", alg: "EdDSA" },
+        ],
+    }
+    eddsa_test_write_private(join_path(dir, "oauth.json"), std.json.encode(cfg_both)) catch { e => fail e }
+    let auth_both = auth_load(dir) catch { e => fail e }
+    assert (try { verify_bearer(mut auth_both, dir, ed_tok_with_rsa_kid)? }) is .Err(_)
+    assert (try { verify_bearer(mut auth_both, dir, rsa_tok_with_ed_kid)? }) is .Err(_)
+
+    // Valid claims JSON for crafted header/token attacks
+    let valid_claims_json = "{\"iss\":${enc_iss},\"aud\":${enc_aud},\"sub\":\"sub-a\",\"client_id\":\"cid-a\",\"jti\":\"jti-craft\",\"exp\":${now_s + 300},\"iat\":${now_s},\"scope\":\"blood.read\"}"
+
+    // alg: none rejected
+    let none_hdr_b64 = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"none\",\"typ\":\"at+jwt\",\"kid\":\"k-ed\"}"), .UrlNoPad)
+    let none_pay_b64 = std.enc.base64_str(std.bytes.of_str(valid_claims_json.clone()), .UrlNoPad)
+    let none_tok = "${none_hdr_b64}.${none_pay_b64}."
+    assert (try { eddsa_verify_oauth_jwt(none_tok.clone(), ed_pub.clone(), issuer.clone(), audience.clone(), now_s)? }) is .Err(_)
+    assert (try { verify_bearer(mut auth_ed, dir, none_tok)? }) is .Err(_)
+
+    // alg: HS256 (key-confusion using Ed25519 public key bytes as HMAC key) rejected
+    let pk_bytes = eddsa_parse_hex32(ed_pub.clone()) catch { e => fail e }
+    let hs256_tok = eddsa_test_sign_hs256_jwt(
+        pk_bytes,
+        "{\"alg\":\"HS256\",\"typ\":\"at+jwt\",\"kid\":\"k-ed\"}",
+        valid_claims_json.clone(),
+    ) catch { e => fail e }
+    assert (try { eddsa_verify_oauth_jwt(hs256_tok.clone(), ed_pub.clone(), issuer.clone(), audience.clone(), now_s)? }) is .Err(_)
+    assert (try { verify_bearer(mut auth_ed, dir, hs256_tok)? }) is .Err(_)
+
+    // TTL > 900s rejected at issuance and verification
+    assert (try {
+        eddsa_sign_oauth_jwt(ed_seed.clone(), "k-ed", issuer.clone(), audience.clone(), "sub-a", "cid-a", "blood.read", now_s, 901)?
+    }) is .Err(_)
+    let over_ttl_claims = "{\"iss\":${enc_iss},\"aud\":${enc_aud},\"sub\":\"sub-a\",\"client_id\":\"cid-a\",\"jti\":\"jti-ttl\",\"exp\":${now_s + 901},\"iat\":${now_s},\"scope\":\"blood.read\"}"
+    let over_ttl_tok = eddsa_test_sign_custom_jwt(
+        ed_seed.clone(),
+        "{\"alg\":\"EdDSA\",\"typ\":\"at+jwt\",\"kid\":\"k-ed\"}",
+        over_ttl_claims,
+    ) catch { e => fail e }
+    assert (try { eddsa_verify_oauth_jwt(over_ttl_tok.clone(), ed_pub.clone(), issuer.clone(), audience.clone(), now_s)? }) is .Err(_)
+    assert (try { verify_bearer(mut auth_ed, dir, over_ttl_tok)? }) is .Err(_)
+
+    // Bad typ ("JWT" and missing typ) rejected
+    let bad_typ_tok = eddsa_test_sign_custom_jwt(
+        ed_seed.clone(),
+        "{\"alg\":\"EdDSA\",\"typ\":\"JWT\",\"kid\":\"k-ed\"}",
+        valid_claims_json.clone(),
+    ) catch { e => fail e }
+    assert (try { eddsa_verify_oauth_jwt(bad_typ_tok.clone(), ed_pub.clone(), issuer.clone(), audience.clone(), now_s)? }) is .Err(_)
+    assert (try { verify_bearer(mut auth_ed, dir, bad_typ_tok)? }) is .Err(_)
+
+    // Empty client_id or scope rejected
+    let empty_cid_claims = "{\"iss\":${enc_iss},\"aud\":${enc_aud},\"sub\":\"sub-a\",\"client_id\":\"\",\"jti\":\"jti-empty\",\"exp\":${now_s + 300},\"iat\":${now_s},\"scope\":\"blood.read\"}"
+    let empty_cid_tok = eddsa_test_sign_custom_jwt(
+        ed_seed.clone(),
+        "{\"alg\":\"EdDSA\",\"typ\":\"at+jwt\",\"kid\":\"k-ed\"}",
+        empty_cid_claims,
+    ) catch { e => fail e }
+    assert (try { eddsa_verify_oauth_jwt(empty_cid_tok, ed_pub.clone(), issuer.clone(), audience.clone(), now_s)? }) is .Err(_)
+
+    // Small-order Ed25519 key rejected by eddsa_verify_oauth_jwt and auth_load
+    let valid_tok = eddsa_sign_oauth_jwt(
+        ed_seed, "k-ed", issuer.clone(), audience.clone(), "sub-a", "cid-a", "blood.read", now_s, 300,
+    ) catch { e => fail e }
+    let zero_pk = "ed25519:0000000000000000000000000000000000000000000000000000000000000000"
+    assert (try { eddsa_verify_oauth_jwt(valid_tok, zero_pk.clone(), issuer.clone(), audience.clone(), now_s)? }) is .Err(_)
+
+    eddsa_test_write_private(join_path(dir, "bad_ed.pub"), zero_pk) catch { e => fail e }
+    let cfg_bad_ed = OauthFile {
+        issuer: issuer.clone(),
+        resource: audience.clone(),
+        clients: clients.clone(),
+        keys: [OauthKey { kid: "k-bad", pem: "bad_ed.pub", alg: "EdDSA" }],
+    }
+    eddsa_test_write_private(join_path(dir, "oauth.json"), std.json.encode(cfg_bad_ed)) catch { e => fail e }
+    assert (try { auth_load(dir)? }) is .Err(_)
+
+    // Unknown key alg rejected by auth_load
+    let cfg_bad_alg = OauthFile {
+        issuer,
+        resource: audience,
+        clients,
+        keys: [OauthKey { kid: "k-hs", pem: "ed.pub", alg: "HS256" }],
+    }
+    eddsa_test_write_private(join_path(dir, "oauth.json"), std.json.encode(cfg_bad_alg)) catch { e => fail e }
+    assert (try { auth_load(dir)? }) is .Err(_)
+  }
+}
+
+test "mesh_open, mesh_dispatch_raw, and mesh_verify_receipt work with Ed25519 coordinator and mixed RS256 + Ed25519 principals" {
+  provide { crypto.awslc.Sys, crypto.awslc.Live, Native, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    let dir = eddsa_test_temp_dir("blood-eddsa-mesh") catch { e => fail e }
+    defer eddsa_test_cleanup_dir(dir)
+
+    let (coord_seed, coord_pub) = eddsa_test_gen_keypair() catch { e => fail e }
+    let (p1_seed, p1_pub) = eddsa_test_gen_keypair() catch { e => fail e }
+    let (p2_priv_rsa, p2_pub_rsa) = eddsa_test_rsa_pair(dir, "p2-rsa") catch { e => fail e }
+    let (other_rsa_priv, other_rsa_pub) = eddsa_test_rsa_pair(dir, "other-rsa") catch { e => fail e }
+
+    let resource = "https://synthetic.eddsa.mesh.example.invalid/mcp"
+    let p1_hash = mesh_principal_hash(resource.clone(), "sub-ed", "cid-ed", "ClientA", "peer-ed") catch { e => fail e }
+    let p2_hash = mesh_principal_hash(resource.clone(), "sub-rsa", "cid-rsa", "ClientB", "peer-rsa") catch { e => fail e }
+
+    let home = std.sys.Env.var_non_empty("BLOOD_MCP_HOME") ?? "."
+    let policy = mesh_policy_load(home)
+
+    // Invalid small-order Ed25519 key rejected by mesh_open
+    let zero_pk = "ed25519:0000000000000000000000000000000000000000000000000000000000000000"
+    assert (try {
+        mesh_open(join_path(dir, "bad1.sqlite"), resource.clone(), "k-coord", coord_seed.clone(), zero_pk.clone(), [], policy.clone())?
+    }) is .Err(_)
+    assert (try {
+        mesh_open(
+            join_path(dir, "bad2.sqlite"),
+            resource.clone(),
+            "k-coord",
+            coord_seed.clone(),
+            coord_pub.clone(),
+            [MeshPrincipalReg { principal_hash: p1_hash.clone(), kid: "k-p1", public_pem: zero_pk, scopes: ["mesh.coordinate"], revoked: false }],
+            policy.clone(),
+        )?
+    }) is .Err(_)
+
+    // Mixed Ed25519 + RS256 principals under Ed25519 coordinator
+    let principals: Vec<MeshPrincipalReg> = [
+        MeshPrincipalReg {
+            principal_hash: p1_hash.clone(),
+            kid: "k-ed-p1",
+            public_pem: p1_pub.clone(),
+            scopes: ["mesh.coordinate", "mesh.execute", "mesh.cancel", "mesh.lifecycle"],
+            revoked: false,
+        },
+        MeshPrincipalReg {
+            principal_hash: p2_hash.clone(),
+            kid: "k-rsa-p2",
+            public_pem: p2_pub_rsa.clone(),
+            scopes: ["mesh.coordinate", "mesh.execute"],
+            revoked: false,
+        },
+    ]
+    let coord = mesh_open(join_path(dir, "mesh.sqlite"), resource, "k-ed-coord", coord_seed.clone(), coord_pub.clone(), principals, policy) catch { e => fail e }
+    defer mesh_close(coord)
+
+    let now: i64 = 1_700_000_200
+    let rev = eddsa_test_hex64("rev-eddsa-1") catch { e => fail e }
+    let req_dig = eddsa_test_hex64("req-eddsa-1") catch { e => fail e }
+    let rcpt_dig = eddsa_test_hex64("rcpt-eddsa-1") catch { e => fail e }
+    let proof1 = eddsa_test_hex64("proof-eddsa-1") catch { e => fail e }
+
+    // Cross-algorithm mismatch: RS256-signed envelope for Ed25519 principal p1 MUST fail
+    let wrong_alg_env = mesh_sign_request(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "1111111111111111",
+        issued_at: now,
+        expires_at: now + 60,
+        expected_epoch: 0,
+        lease_ttl_s: 30,
+        kid: "k-ed-p1",
+    }, p2_priv_rsa.clone()) catch { e => fail e }
+    assert (try { mesh_dispatch_raw(coord, std.json.encode(wrong_alg_env), now)? }) is .Err(_)
+
+    // Cross-algorithm mismatch: Ed25519-signed envelope for RS256 principal p2 MUST fail
+    let wrong_alg_env2 = mesh_sign_request(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        nonce: "2222222222222222",
+        issued_at: now,
+        expires_at: now + 60,
+        expected_epoch: 0,
+        lease_ttl_s: 30,
+        kid: "k-rsa-p2",
+    }, p1_seed.clone()) catch { e => fail e }
+    assert (try { mesh_dispatch_raw(coord, std.json.encode(wrong_alg_env2), now)? }) is .Err(_)
+
+    // 1. Ed25519 principal claims epoch 1, verifies readiness, enqueues, starts, and settles op1
+    let op1 = "aaaa1111bbbb2222cccc3333dddd4444"
+    let claim1 = mesh_sign_request(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: "5e55ed0000000001",
+        nonce: "3333333333333333",
+        issued_at: now,
+        expires_at: now + 60,
+        expected_epoch: 0,
+        lease_ttl_s: 30,
+        kid: "k-ed-p1",
+    }, p1_seed.clone()) catch { e => fail e }
+    let r_c1 = mesh_dispatch_raw(coord, std.json.encode(claim1), now) catch { e => fail e }
+    assert r_c1.ok && r_c1.epoch == 1 && !r_c1.ready
+
+    let ready1 = mesh_sign_request(MeshEnvelope {
+        kind: "verify_readiness",
+        session_id: "5e55ed0000000001",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        nonce: "4444444444444444",
+        issued_at: now,
+        expires_at: now + 60,
+        expected_epoch: 1,
+        checkpoint_seq: 0,
+        checkpoint_digest: "",
+        read_proof_digest: proof1.clone(),
+        revision_digest: rev.clone(),
+        worker_present: true,
+        launcher_present: true,
+        kid: "k-ed-p1",
+    }, p1_seed.clone()) catch { e => fail e }
+    let r_r1 = mesh_dispatch_checked(coord, std.json.encode(ready1), now, proof1, rev.clone()) catch { e => fail e }
+    assert r_r1.ok && r_r1.ready
+
+    let enq1 = mesh_sign_request(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op1.clone(),
+        wake_id: "a1b2c3d4e5f60001",
+        nonce: "5555555555555555",
+        issued_at: now,
+        expires_at: now + 60,
+        deadline_s: now + 90,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        kid: "k-ed-p1",
+    }, p1_seed.clone()) catch { e => fail e }
+    assert (mesh_dispatch_raw(coord, std.json.encode(enq1), now) catch { e => fail e }).ok
+
+    let start1 = mesh_sign_request(MeshEnvelope {
+        kind: "start",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op1.clone(),
+        nonce: "6666666666666666",
+        issued_at: now + 1,
+        expires_at: now + 61,
+        expected_epoch: 1,
+        kid: "k-ed-p1",
+    }, p1_seed.clone()) catch { e => fail e }
+    assert (mesh_dispatch_raw(coord, std.json.encode(start1), now + 1) catch { e => fail e }).ok
+
+    let done1 = mesh_sign_request(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        op_id: op1,
+        nonce: "7777777777777777",
+        issued_at: now + 2,
+        expires_at: now + 62,
+        expected_epoch: 1,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        receipt_digest: rcpt_dig.clone(),
+        outcome: "ok",
+        kid: "k-ed-p1",
+    }, p1_seed) catch { e => fail e }
+    let r_d1 = mesh_dispatch_raw(coord, std.json.encode(done1), now + 2) catch { e => fail e }
+    let rcpt1 = r_d1.receipt ?? fail reject("missing ed25519 receipt")
+    assert rcpt1.body.coord_kid == "k-ed-coord"
+    assert (mesh_verify_receipt(rcpt1.clone(), coord_pub.clone()) catch { _ => false })
+    assert mesh_verify_receipt_ed25519(rcpt1.clone(), coord_pub.clone())
+
+    // Tampered receipt & cross-algorithm receipt verification must fail
+    let bad_rcpt = rcpt1.clone()
+    bad_rcpt.body.settled_epoch = 42
+    assert !(mesh_verify_receipt(bad_rcpt, coord_pub.clone()) catch { _ => false })
+    assert !(mesh_verify_receipt(rcpt1.clone(), other_rsa_pub.clone()) catch { _ => false })
+    assert !(mesh_verify_receipt(rcpt1, p1_pub) catch { _ => false })
+
+    // 2. After lease expires at now+31, RS256 principal p2 claims epoch 2 and settles op2 under same Ed25519 coordinator
+    let now2 = now + 35
+    let proof2 = eddsa_test_hex64("proof-rsa-2") catch { e => fail e }
+    let op2 = "eeee1111ffff22220000333344445555"
+    let claim2 = mesh_sign_request(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        session_id: "5e55ed0000000001",
+        nonce: "8888888888888888",
+        issued_at: now2,
+        expires_at: now2 + 60,
+        expected_epoch: 1,
+        lease_ttl_s: 30,
+        kid: "k-rsa-p2",
+    }, p2_priv_rsa.clone()) catch { e => fail e }
+    let r_c2 = mesh_dispatch_raw(coord, std.json.encode(claim2), now2) catch { e => fail e }
+    assert r_c2.ok && r_c2.epoch == 2
+
+    let ready2 = mesh_sign_request(MeshEnvelope {
+        kind: "verify_readiness",
+        session_id: "5e55ed0000000001",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        nonce: "9999999999999999",
+        issued_at: now2,
+        expires_at: now2 + 60,
+        expected_epoch: 2,
+        checkpoint_seq: 0,
+        checkpoint_digest: "",
+        read_proof_digest: proof2.clone(),
+        revision_digest: rev.clone(),
+        worker_present: true,
+        launcher_present: true,
+        kid: "k-rsa-p2",
+    }, p2_priv_rsa.clone()) catch { e => fail e }
+    assert (mesh_dispatch_checked(coord, std.json.encode(ready2), now2, proof2, rev.clone()) catch { e => fail e }).ready
+
+    let enq2 = mesh_sign_request(MeshEnvelope {
+        kind: "enqueue",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        op_id: op2.clone(),
+        wake_id: "a1b2c3d4e5f60002",
+        nonce: "aaaaaaaaaaaaaaaa",
+        issued_at: now2,
+        expires_at: now2 + 60,
+        deadline_s: now2 + 90,
+        revision_digest: rev.clone(),
+        request_digest: req_dig.clone(),
+        kid: "k-rsa-p2",
+    }, p2_priv_rsa.clone()) catch { e => fail e }
+    assert (mesh_dispatch_raw(coord, std.json.encode(enq2), now2) catch { e => fail e }).ok
+
+    let start2 = mesh_sign_request(MeshEnvelope {
+        kind: "start",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        op_id: op2.clone(),
+        nonce: "bbbbbbbbbbbbbbbb",
+        issued_at: now2 + 1,
+        expires_at: now2 + 61,
+        expected_epoch: 2,
+        kid: "k-rsa-p2",
+    }, p2_priv_rsa.clone()) catch { e => fail e }
+    assert (mesh_dispatch_raw(coord, std.json.encode(start2), now2 + 1) catch { e => fail e }).ok
+
+    let done2 = mesh_sign_request(MeshEnvelope {
+        kind: "complete",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p2_hash.clone(),
+        op_id: op2,
+        nonce: "cccccccccccccccc",
+        issued_at: now2 + 2,
+        expires_at: now2 + 62,
+        expected_epoch: 2,
+        revision_digest: rev,
+        request_digest: req_dig,
+        receipt_digest: rcpt_dig,
+        outcome: "ok",
+        kid: "k-rsa-p2",
+    }, p2_priv_rsa) catch { e => fail e }
+    let r_d2 = mesh_dispatch_raw(coord, std.json.encode(done2), now2 + 2) catch { e => fail e }
+    let rcpt2 = r_d2.receipt ?? fail reject("missing ed25519 receipt for rsa principal")
+    assert rcpt2.body.settled_epoch == 2
+    assert (mesh_verify_receipt(rcpt2.clone(), coord_pub) catch { _ => false })
+
+    // Verify an RS256-signed receipt is rejected under Ed25519 coordinator key and vice versa
+    let rsa_coord_rcpt = mesh_sign_receipt(rcpt2.body.clone(), other_rsa_priv) catch { e => fail e }
+    assert !(mesh_verify_receipt(rsa_coord_rcpt.clone(), coord.coord_pub_pem.clone()) catch { _ => false })
+    assert (mesh_verify_receipt(rsa_coord_rcpt, other_rsa_pub) catch { _ => false })
+  }
+}

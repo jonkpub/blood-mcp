@@ -292,7 +292,7 @@ pub fn staging_verify_read_only_auth(
     read_prefix: str,
     allowed_path: str,
     denied_path: str,
-) -> StagingAuthReport needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+) -> StagingAuthReport needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } fails { Rejected } {
     require(state_dir.len() > 0 && !state_dir.contains(".."), "invalid state directory")?
     require(read_prefix.len() > 0, "missing read_prefix")?
     require(issuer.len() > 0 && audience.starts_with("https://") && audience.ends_with("/mcp"), "invalid oauth parameters")?
@@ -447,7 +447,7 @@ pub fn staging_verify_read_only_auth(
     }
 }
 
-priv fn require_verify_rejected(mut auth: AuthState, state_dir: str, token: str, msg: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+priv fn require_verify_rejected(mut auth: AuthState, state_dir: str, token: str, msg: str) needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } fails { Rejected } {
     let res = try { verify_bearer(mut auth, state_dir, token)? }
     require(res is .Err(_), msg)?
 }

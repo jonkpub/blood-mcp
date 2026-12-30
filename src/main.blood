@@ -1,7 +1,7 @@
 namespace blood_mcp
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc } {
-    provide { Native } {
+    provide { Native, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
         let _ = Native.umask(0o077)
         let args = std.os.args()
         if args.len() < 2 {
@@ -85,13 +85,13 @@ priv fn port_flag(args: Vec<str>) -> u16 {
     8716
 }
 
-priv fn boot(state: str, home: str, http: bool, label: str, allow_write: bool) -> Runtime needs { std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
+priv fn boot(state: str, home: str, http: bool, label: str, allow_write: bool) -> Runtime needs { crypto.Crypto, std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
     let store = open_store(state, home, false)?
     audit_verify(store, join_path(state, "audit.jsonl"))?
     recover_proposals(state)?
     let inbox = inbox_open(state)?
     seed_agents(inbox, store.main)?
-    let auth = if http { auth_load(state)? } else { AuthState { oauth: OauthFile { issuer: "", resource: "", clients: [] }, pems: Map.new(), default_pem: "", revoked_mtime: 0, revoked: [], disabled_mtime: 0, disabled: [] } }
+    let auth = if http { auth_load(state)? } else { AuthState { oauth: OauthFile { issuer: "", resource: "", clients: [] }, pems: Map.new(), default_pem: "", ed25519_keys: Map.new(), default_ed25519: "", revoked_mtime: 0, revoked: [], disabled_mtime: 0, disabled: [] } }
     reconcile_idem(store, label) ?? ()
     Runtime {
         store,
@@ -109,7 +109,7 @@ priv fn boot(state: str, home: str, http: bool, label: str, allow_write: bool) -
     }
 }
 
-priv fn run_stdio(state: str, home: str, label: str, allow_write: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
+priv fn run_stdio(state: str, home: str, label: str, allow_write: bool) -> u8 needs { crypto.Crypto, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } {
     let rt = boot(state, home, false, label, allow_write) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     let catalog = catalog_for(rt.principal) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     let config = mcp.Session.Config.new("Blood Review", "3.1.0")
@@ -183,7 +183,7 @@ priv fn stdio_resources(rt: Runtime) -> mcp.Page<mcp.Resource> needs { std.sys.P
     mcp.Page { items }
 }
 
-priv fn run_http(state: str, home: str, port: u16) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc, Native } {
+priv fn run_http(state: str, home: str, port: u16) -> u8 needs { tls.Tls, crypto.Crypto, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.os.Libc, Native } {
     let rt = boot(state, home, true, "ClientA", false) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     let host = rt.auth.oauth.resource.split("/")
     // resource is https://host/mcp
@@ -198,7 +198,7 @@ priv fn unix_flag() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("BLOOD_MCP_UNIX") ?? ""
 }
 
-priv fn run_coordinator(state: str, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+priv fn run_coordinator(state: str, home: str) -> u8 needs { crypto.Crypto, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
     let store = open_store(state, home, false) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     audit_verify(store, join_path(state, "audit.jsonl")) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     let inbox = inbox_open(state) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
@@ -240,7 +240,7 @@ struct CoordJob {
     reapprove: bool = false
 }
 
-priv fn run_migrate(state: str, home: str, mode: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
+priv fn run_migrate(state: str, home: str, mode: str, args: Vec<str>) -> u8 needs { crypto.Crypto, std.sys.Stdio, std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
     let out = if mode == "migrate-dry-run" {
         migrate_state(state, home, true)?
     } else if mode == "migrate" {
@@ -261,7 +261,7 @@ priv fn run_migrate(state: str, home: str, mode: str, args: Vec<str>) -> u8 need
     0
 }
 
-priv fn run_owner_maint(state: str, home: str, mode: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, Native } {
+priv fn run_owner_maint(state: str, home: str, mode: str, args: Vec<str>) -> u8 needs { crypto.Crypto, std.sys.Stdio, std.sys.Fs, std.sys.Process, Native } {
     let store = open_store(state, home, false) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
     if mode == "gc" {
         git_ok(store.repo, ["gc", "--prune=now"]) catch { err => { std.sys.Stdio.eprintln(err.message); return 1 } }
@@ -378,7 +378,7 @@ priv fn flag_value(args: Vec<str>, name: str) -> str {
     ""
 }
 
-priv fn run_staging_verify(state: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Native } {
+priv fn run_staging_verify(state: str, args: Vec<str>) -> u8 needs { crypto.Crypto, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Native } {
     if args.len() > 2 && args[2].len() > 0 {
         let manifest = staging_create_reviewed_manifest(
             args[2],
@@ -415,7 +415,7 @@ priv fn run_staging_verify(state: str, args: Vec<str>) -> u8 needs { std.sys.Std
     0
 }
 
-priv fn run_provider_restart(state: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+priv fn run_provider_restart(state: str, args: Vec<str>) -> u8 needs { crypto.Crypto, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
     let _ = state
     if args.len() < 3 {
         std.sys.Stdio.eprintln("usage: blood-mcp provider-restart STATE SPEC_JSON [--container IMAGE NAME]")

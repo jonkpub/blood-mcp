@@ -21,11 +21,8 @@ pub fn sha256_hex(data: [u8]) -> str needs { Native } fails { Rejected } {
     hex_of(slice)
 }
 
-pub fn hmac_hex(key: [u8], data: [u8]) -> str needs { Native } fails { Rejected } {
-    let out = std.bytes.Bytes.zeroed(32)
-    let slice = out.slice_mut(0, 32)
-    require(Native.hmac_sha256(key, data, mut slice) == 0, "hmac failed")?
-    hex_of(slice)
+pub fn hmac_hex(key: [u8], data: [u8]) -> str needs { crypto.Crypto } fails { Rejected } {
+    awslc_hmac_sha256_hex(key, data)?
 }
 
 pub fn identity_json(kind: str, subject: str, client_id: str, label: str) -> str {

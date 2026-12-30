@@ -6,7 +6,7 @@ pub struct SchemaFile {
     pub mode: str = "demo"
 }
 
-pub fn migrate_state(state: str, home: str, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
+pub fn migrate_state(state: str, home: str, dry_run: bool) -> str needs { crypto.Crypto, std.sys.Fs, std.sys.Process, Native, std.sys.Clock } fails { Rejected } {
     require(Native.private_dir(std.bytes.of_str(state)) == 0, "state directory must be private")?
     let before = fingerprint_state(state)?
     let version = read_schema_version(state)
@@ -75,7 +75,7 @@ priv fn migrate_apply(state: str, store: Store) needs { std.sys.Fs, Native } fai
     write_private_text(legacy, store.main)?
 }
 
-pub fn rollback_state(state: str, home: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+pub fn rollback_state(state: str, home: str) -> str needs { crypto.Crypto, std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
     let backup = join_path(state, "backup")
     require(Native.private_dir(std.bytes.of_str(backup)) == 0, "backup unavailable")?
     let before = fingerprint_backup(backup)?
@@ -97,7 +97,7 @@ pub fn rollback_state(state: str, home: str) -> str needs { std.sys.Fs, std.sys.
     finish_rollback(state, home, before)?
 }
 
-priv fn finish_rollback(state: str, home: str, before: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+priv fn finish_rollback(state: str, home: str, before: str) -> str needs { crypto.Crypto, std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
     let store = open_store(state, home, false)?
     let audit = audit_verify(store, join_path(state, "audit.jsonl"))?
     let after = fingerprint_state(state)?
@@ -162,7 +162,7 @@ priv fn guidance_disposition(state: str) -> str needs { Native } fails { Rejecte
     s
 }
 
-pub fn cutover_health(state: str, home: str) -> str needs { std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
+pub fn cutover_health(state: str, home: str) -> str needs { crypto.Crypto, std.sys.Fs, std.sys.Process, Native } fails { Rejected } {
     let store = open_store(state, home, false)?
     let audit = audit_verify(store, join_path(state, "audit.jsonl"))?
     let s = "{\"ok\":true,\"schema\":"

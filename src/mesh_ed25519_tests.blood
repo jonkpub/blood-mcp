@@ -8,7 +8,7 @@ priv fn wake_verify_err(
     server_id: str,
     expected_checkpoint: u64,
     now_s: u64,
-) -> str needs { Native } {
+) -> str needs { crypto.Crypto, Native } {
     let _ = verify_ed25519_wake_intent(
         signed,
         expected_session,
@@ -23,8 +23,20 @@ priv fn wake_verify_err(
     ""
 }
 
+priv fn ed_test_hex32(s: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.enc.hex_decode(s, mut out) catch { _ => 0u64 }
+    out
+}
+
+priv fn ed_test_hex64(s: str) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let _ = std.enc.hex_decode(s, mut out) catch { _ => 0u64 }
+    out
+}
+
 test "ed25519 wake intent matches cross-language dev session.rs vector byte-for-byte" {
-  provide { Native } {
+  provide { Native, crypto.awslc.Sys, crypto.awslc.Live } {
     // Generated independently with Node 22 crypto (Ed25519 seed = 0x42 * 32) over
     // b"blood-mcp-wake-v1\0" + compact JSON matching `iroh-adapter/src/session.rs`.
     let principal = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
@@ -71,7 +83,7 @@ test "ed25519 wake intent matches cross-language dev session.rs vector byte-for-
 }
 
 test "ed25519 wake intent enforces peer/server separation, 120s ttl, restore checkpoint, and hex rules" {
-  provide { Native } {
+  provide { Native, crypto.awslc.Sys, crypto.awslc.Live } {
     let (seed, pubk) = ed25519_keygen_hex() catch { e => fail e }
     let peer = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let server = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -154,4 +166,146 @@ test "ed25519 wake intent enforces peer/server separation, 120s ttl, restore che
         sess, pubk, peer, server, 7, base_now,
     ) == "invalid hex length"
   }
+}
+
+test "awslc_hmac_sha256_hex matches RFC 4231 test case 2 and OpenSSL 3 Native.hmac_sha256" {
+  provide { Native, crypto.awslc.Sys, crypto.awslc.Live } {
+    let key = b"Jefe"
+    let data = b"what do ya want for nothing?"
+    let expected = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+    let got = awslc_hmac_sha256_hex(key, data) catch { e => fail e }
+    assert got == expected
+
+    let via_util = hmac_hex(key, data) catch { e => fail e }
+    assert via_util == expected
+
+    let native_out = std.bytes.Bytes.zeroed(32)
+    let native_sl = native_out.slice_mut(0, 32)
+    assert Native.hmac_sha256(key, data, mut native_sl) == 0
+    assert got == hex_of(native_sl)
+
+    // Non-empty key + empty data parity with OpenSSL 3 Native.hmac_sha256
+    let edata_got = awslc_hmac_sha256_hex(b"k", b"") catch { e => fail e }
+    let edata_nat = std.bytes.Bytes.zeroed(32)
+    let edata_sl = edata_nat.slice_mut(0, 32)
+    assert Native.hmac_sha256(b"k", b"", mut edata_sl) == 0
+    assert edata_got == hex_of(edata_sl)
+
+    // Empty key + empty data matches RFC 2104 vector
+    let empty_got = awslc_hmac_sha256_hex(b"", b"") catch { e => fail e }
+    assert empty_got == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+  }
+}
+
+test "ed25519_pubkey_valid and awslc_ed25519_verify reject small-order torsion and non-canonical y >= p" {
+  provide { Native, crypto.awslc.Sys, crypto.awslc.Live } {
+    let valid_pk = ed_test_hex32("2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12")
+    assert ed25519_pubkey_valid(valid_pk)
+
+    // Cross-language vector verifies under awslc_ed25519_verify
+    let intent = WakeIntent {
+        session: "0123456789abcdef0123456789abcdef",
+        principal: "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+        operation: "fedcba9876543210fedcba9876543210",
+        action: "reconnect",
+        epoch: 2,
+        checkpoint: 7,
+        nonce: "aabbccddeeff00112233445566778899",
+        expires: 1_700_000_120,
+    }
+    let msg = wake_intent_message(intent)
+    let valid_sig = ed_test_hex64("2804c927bcb18fb7b918747123926452eb8831000d7861e3d1989ae0422273f49ae8ff69d9896aac49e1ebf2527691278de417ea3fac8c163e8389f4a04d4503")
+    assert awslc_ed25519_verify(valid_pk, msg.view_of(), valid_sig)
+
+    // Non-32-byte keys rejected
+    let short_pk: [u8; 31] = [0x21u8; 31]
+    let long_pk: [u8; 33] = [0x21u8; 33]
+    assert !ed25519_pubkey_valid(b"")
+    assert !ed25519_pubkey_valid(short_pk)
+    assert !ed25519_pubkey_valid(long_pk)
+    assert !awslc_ed25519_verify(short_pk, msg.view_of(), valid_sig)
+    assert !awslc_ed25519_verify(valid_pk, msg.view_of(), [0u8; 63])
+
+    // All 8 canonical small-order torsion points + sign-bit variants + non-canonical y >= p equivalents
+    let bad_keys: Vec<[u8; 32]> = [
+        ed_test_hex32("0000000000000000000000000000000000000000000000000000000000000000"),
+        ed_test_hex32("0000000000000000000000000000000000000000000000000000000000000080"),
+        ed_test_hex32("0100000000000000000000000000000000000000000000000000000000000000"),
+        ed_test_hex32("0100000000000000000000000000000000000000000000000000000000000080"),
+        ed_test_hex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        ed_test_hex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        ed_test_hex32("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+        ed_test_hex32("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+        ed_test_hex32("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+        ed_test_hex32("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+        ed_test_hex32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        ed_test_hex32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        ed_test_hex32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        ed_test_hex32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        ed_test_hex32("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        ed_test_hex32("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+    ]
+    let dummy_sig: [u8; 64] = [0u8; 64]
+    for bk in bad_keys {
+        assert !ed25519_pubkey_valid(bk)
+        assert !awslc_ed25519_verify(bk, b"", dummy_sig)
+        assert !awslc_ed25519_verify(bk, msg.view_of(), valid_sig)
+    }
+
+    // Seed length errors fail cleanly and wipe secret state
+    let r_pk = try awslc_ed25519_public_key([0u8; 31])
+    assert r_pk is .Err(_)
+    let r_sig = try awslc_ed25519_sign([0u8; 31], b"msg")
+    assert r_sig is .Err(_)
+  }
+}
+
+test "DI swap parity between crypto.awslc.Live and crypto.Unaudited" {
+    let key = b"Jefe"
+    let data = b"what do ya want for nothing?"
+    let principal = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+    let peer = "1111111111111111111111111111111111111111111111111111111111111111"
+    let server = "2222222222222222222222222222222222222222222222222222222222222222"
+    let sess = "0123456789abcdef0123456789abcdef"
+    let sig = "2804c927bcb18fb7b918747123926452eb8831000d7861e3d1989ae0422273f49ae8ff69d9896aac49e1ebf2527691278de417ea3fac8c163e8389f4a04d4503"
+    let intent = WakeIntent {
+        session: sess.clone(),
+        principal: principal.clone(),
+        operation: "fedcba9876543210fedcba9876543210",
+        action: "reconnect",
+        epoch: 2,
+        checkpoint: 7,
+        nonce: "aabbccddeeff00112233445566778899",
+        expires: 1_700_000_120,
+    }
+    let signed = SignedWakeIntent { intent: intent.clone(), signature: sig.clone() }
+    let tampered = intent.clone()
+    tampered.checkpoint = 8
+    let bad_signed = SignedWakeIntent { intent: tampered, signature: sig }
+
+    let awslc_hmac = provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        awslc_hmac_sha256_hex(key, data) catch { e => fail e }
+    }
+    let un_hmac = provide { crypto.Unaudited } {
+        awslc_hmac_sha256_hex(key, data) catch { e => fail e }
+    }
+    assert awslc_hmac == un_hmac
+
+    let awslc_wake = provide { Native, crypto.awslc.Sys, crypto.awslc.Live } {
+        verify_ed25519_wake_intent(signed.clone(), sess.clone(), principal.clone(), peer.clone(), server.clone(), 7, 1_700_000_000) catch { e => fail e }
+    }
+    let un_wake = provide { Native, crypto.Unaudited } {
+        verify_ed25519_wake_intent(signed, sess.clone(), principal.clone(), peer.clone(), server.clone(), 7, 1_700_000_000) catch { e => fail e }
+    }
+    assert awslc_wake == un_wake
+
+    let awslc_err = provide { Native, crypto.awslc.Sys, crypto.awslc.Live } {
+        wake_verify_err(bad_signed.clone(), sess.clone(), principal.clone(), peer.clone(), server.clone(), 8, 1_700_000_000)
+    }
+    let un_err = provide { Native, crypto.Unaudited } {
+        wake_verify_err(bad_signed, sess, principal, peer, server, 8, 1_700_000_000)
+    }
+    assert awslc_err == un_err
+    assert awslc_err == "ed25519 signature verification failed"
 }

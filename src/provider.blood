@@ -369,7 +369,7 @@ pub fn provider_build_restart_ack(
     checkpoint_digest: str,
     lease_ttl_s: i64,
     now_s: i64,
-) -> str needs { Native } fails { Rejected } {
+) -> str needs { Native, crypto.Crypto } fails { Rejected } {
     require(is_hex64(principal_hash), "invalid principal_hash")?
     require(is_lower_hex_bounded(nonce, 16, 64), "invalid nonce")?
     require(outcome.provider_class.len() > 0, "missing provider_class")?

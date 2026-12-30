@@ -54,7 +54,7 @@ priv fn mesh_gate_bind(db: i64, binding: str, env: MeshEnvelope) needs { Native 
     }
 }
 
-pub fn synthetic_mesh_step(dir: str, home: str) -> MeshStepResult needs { Native, std.sys.Clock, std.sys.Fs } fails { Rejected } {
+pub fn synthetic_mesh_step(dir: str, home: str) -> MeshStepResult needs { crypto.Crypto, Native, std.sys.Clock, std.sys.Fs } fails { Rejected } {
     require(dir.starts_with("/") && Native.private_dir(std.bytes.of_str(dir)) == 0, "private staging only")?
     require(gate_text(dir, "enabled")? == "synthetic-local", "revoked")?
     let config = gate_text(dir, "pin.json")?

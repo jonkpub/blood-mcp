@@ -61,7 +61,7 @@ pub fn seed_agents(inbox: Inbox, revision: str) needs { Native, std.sys.Clock } 
     }
 }
 
-pub fn guidance_submit(inbox: Inbox, store: Store, cache: PolicyCache, actor: str, label: str, alias: str, revision: str, message: str, key: str) -> str needs { Native, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Rejected } {
+pub fn guidance_submit(inbox: Inbox, store: Store, cache: PolicyCache, actor: str, label: str, alias: str, revision: str, message: str, key: str) -> str needs { Native, crypto.Crypto, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Rejected } {
     require(alias == "research-agent" || alias == "implementation-agent" || alias == "review-agent", "invalid target or revision/key")?
     require(is_hex40(revision), "invalid target or revision/key")?
     require(key.len() >= 16 && key.len() <= 64, "invalid target or revision/key")?
@@ -112,7 +112,7 @@ priv fn count_over(rows: str, max: u64) -> bool {
     rows.contains("\"n\":513") || rows.contains("\"n\":600") || max == 0
 }
 
-pub fn guidance_inbox(inbox: Inbox, store: Store, actor: str) -> str needs { Native } fails { Rejected } {
+pub fn guidance_inbox(inbox: Inbox, store: Store, actor: str) -> str needs { Native, crypto.Crypto } fails { Rejected } {
     let actor_mac = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str(actor))?
     let rows = sqlite_query(inbox.db, "SELECT id,alias,revision,message,stamp,updated,state,outcome,stale FROM guidance WHERE actor=? ORDER BY stamp DESC LIMIT 32", encode_one(actor_mac))?
     let s = "{\"guidance\":"

@@ -49,7 +49,7 @@ pub fn audit_open(state: str) -> Audit needs { std.sys.Fs, Native } {
     audit
 }
 
-pub fn audit_write(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+pub fn audit_write(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } fails { Rejected } {
     let lock_path = join_path(store.root, "audit.lock")
     let locked = std.sys.Fs.lock_path_within(lock_path, std.time.millis(LOCK_TIMEOUT_MS)) catch { _ => fail reject("audit busy") }
     let result = append_checked(mut audit, store, row) catch {
@@ -59,7 +59,7 @@ pub fn audit_write(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs,
     result
 }
 
-priv fn append_checked(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+priv fn append_checked(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } fails { Rejected } {
     let _ = audit_verify(store, audit.path)?
     refresh_audit_tip(mut audit)
     rotate_if_needed(audit.path)?
@@ -85,7 +85,7 @@ priv fn refresh_audit_tip(mut audit: Audit) needs { std.sys.Fs } {
     audit.seq = seq
 }
 
-priv fn append_chained(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+priv fn append_chained(mut audit: Audit, store: Store, row: str) needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } fails { Rejected } {
     audit.seq += 1
     let stamp = wall_seconds()
     let body = "{\"seq\":"
@@ -125,7 +125,7 @@ priv fn rotate_if_needed(path: str) needs { std.sys.Fs } fails { Rejected } {
     }
 }
 
-pub fn audit_auth_denied(mut audit: Audit, store: Store) needs { std.sys.Fs, std.sys.Clock, Native } {
+pub fn audit_auth_denied(mut audit: Audit, store: Store) needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } {
     let now = std.sys.Clock.now()
     if audit.fail_window_start == 0 || now - audit.fail_window_start > 60_000_000_000 {
         if audit.fail_count > 0 {
@@ -142,7 +142,7 @@ pub fn audit_auth_denied(mut audit: Audit, store: Store) needs { std.sys.Fs, std
     }
 }
 
-priv fn auth_row(store: Store, count: u64) -> str needs { Native } {
+priv fn auth_row(store: Store, count: u64) -> str needs { Native, crypto.Crypto } {
     let mac = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str("auth_denied")) ?? "0"
     let s = "{\"status\":\"auth_denied\",\"count\":"
     std.text.push_u64(mut s, count)
@@ -152,11 +152,11 @@ priv fn auth_row(store: Store, count: u64) -> str needs { Native } {
     s
 }
 
-pub fn audit_event(mut audit: Audit, store: Store, actor: str, tool: str, status: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+pub fn audit_event(mut audit: Audit, store: Store, actor: str, tool: str, status: str) needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } fails { Rejected } {
     audit_event_ex(mut audit, store, actor, tool, status, "", "")?
 }
 
-pub fn audit_event_ex(mut audit: Audit, store: Store, actor: str, tool: str, status: str, revision: str, transport: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+pub fn audit_event_ex(mut audit: Audit, store: Store, actor: str, tool: str, status: str, revision: str, transport: str) needs { std.sys.Fs, std.sys.Clock, Native, crypto.Crypto } fails { Rejected } {
     let actor_mac = hmac_hex(store.hmac_key.view_of(), std.bytes.of_str(actor)) ?? "0"
     let s = "{\"status\":"
     s.push(std.json.encode(status))
@@ -181,7 +181,7 @@ pub fn write_audit_head(state: str, seq: u64, mac: str) needs { std.sys.Fs, Nati
     write_private_text(audit_head_path(state), body)?
 }
 
-pub fn audit_verify(store: Store, path: str) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+pub fn audit_verify(store: Store, path: str) -> str needs { std.sys.Fs, Native, crypto.Crypto } fails { Rejected } {
     let prev = "0"
     let n: u64 = 0
     let rotated = path.clone()
@@ -211,7 +211,7 @@ priv fn audit_ok(records: u64) -> str {
     s
 }
 
-priv fn verify_audit_segment(store: Store, path: str, start_prev: str, start_n: u64) -> AuditTip needs { std.sys.Fs, Native } fails { Rejected } {
+priv fn verify_audit_segment(store: Store, path: str, start_prev: str, start_n: u64) -> AuditTip needs { std.sys.Fs, Native, crypto.Crypto } fails { Rejected } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, 8_388_608) catch { _ => fail reject("audit unavailable") }
     let text = bytes_to_str(data)?
     let prev = start_prev.clone()
