@@ -1,0 +1,465 @@
+namespace blood_mesh_kernel
+
+pub fn root() {}
+
+@export("bm_root")
+pub fn bm_root() -> u32 {
+    0x424d_4b31
+}
+
+@export("bm_validate_opaque")
+pub fn bm_validate_opaque(data: [u8]) -> i32 {
+    if data.len() == 0 || data.len() > 4096 {
+        return 1
+    }
+    if has_control_or_bidi(data) {
+        return 2
+    }
+    if has_forbidden_marker(data) {
+        return 3
+    }
+    validate_json_envelope(data)
+}
+
+@export("bm_wake_reserve")
+pub fn bm_wake_reserve(now_s: i64, attempts: i32, window_deadline: i64, next_at: i64, stopped: i32) -> i64 {
+    if stopped != 0 {
+        return -1
+    }
+    if attempts >= 5 || (window_deadline > 0 && now_s >= window_deadline) {
+        return -2
+    }
+    if now_s < next_at {
+        return next_at.saturating_sub(now_s)
+    }
+    0
+}
+
+@export("bm_wake_feedback_wait")
+pub fn bm_wake_feedback_wait(
+    now_s: i64,
+    status: i32,
+    delivered: i32,
+    retry_after_s: i32,
+    attempts: i32,
+    next_at: i64,
+    jitter_seed: u64,
+) -> i64 {
+    if status == 200 && delivered == 1 {
+        return 0
+    }
+    let retryable_status = status == 429 || (status == 200 && delivered == 0)
+    if !retryable_status || retry_after_s < 1 || retry_after_s > 120 {
+        return -1
+    }
+    let clamped: i32 = if attempts < 0 { 0 } else if attempts > 5 { 5 } else { attempts }
+    let pow2: u64 = 1u64 << clamped.to_u64()
+    let cap: u64 = if pow2 > 30 { 30 } else { pow2 }
+    let jitter: i64 = (jitter_seed % (cap + 1)).to_i64()
+    let wait_hint: i64 = now_s.saturating_add(retry_after_s.to_i64())
+    let wait_cool: i64 = now_s.saturating_add(15).saturating_add(jitter)
+    let out: i64 = next_at
+    if wait_hint > out { out = wait_hint }
+    if wait_cool > out { out = wait_cool }
+    out
+}
+
+@export("bm_wake_ready_reset_next_at")
+pub fn bm_wake_ready_reset_next_at(_now_s: i64, last_wake_at: i64, next_at: i64) -> i64 {
+    let cooldown: i64 = if last_wake_at > 0 { last_wake_at.saturating_add(15) } else { 0 }
+    if next_at > cooldown { next_at } else { cooldown }
+}
+
+priv fn has_control_or_bidi(data: [u8]) -> bool {
+    let n = data.len()
+    for i in 0..n {
+        let b = data[i]
+        if b < 32 || b == 127 {
+            return true
+        }
+        if i + 2 < n {
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            if b == 0xE2 && b1 == 0x80 && (b2 == 0x8E || b2 == 0x8F || (b2 >= 0xAA && b2 <= 0xAE)) {
+                return true
+            }
+            if b == 0xE2 && b1 == 0x81 && b2 >= 0xA6 && b2 <= 0xA9 {
+                return true
+            }
+            if b == 0xEF && b1 == 0xBB && b2 == 0xBF {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn contains_ascii_ci(haystack: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    let hlen = haystack.len()
+    let nlen = nb.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen + 1
+    for i in 0..limit {
+        let ok = for j in 0..nlen {
+            if ascii_lower(haystack[i + j]) != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_forbidden_marker(data: [u8]) -> bool {
+    if contains_ascii_ci(data, "bearer ") { return true }
+    if contains_ascii_ci(data, "-----begin ") { return true }
+    if contains_ascii_ci(data, "api_key") { return true }
+    if contains_ascii_ci(data, "api-key") { return true }
+    if contains_ascii_ci(data, "password") { return true }
+    if contains_ascii_ci(data, "secret_value") { return true }
+    if contains_ascii_ci(data, "client_secret") { return true }
+    if contains_ascii_ci(data, "refresh_token") { return true }
+    if contains_ascii_ci(data, "access_token") { return true }
+    if contains_ascii_ci(data, "anchor_sha256") { return true }
+    if contains_ascii_ci(data, "blob_grant") { return true }
+    if contains_ascii_ci(data, "http://") { return true }
+    if contains_ascii_ci(data, "https://") { return true }
+    if contains_ascii_ci(data, "file://") { return true }
+    if contains_ascii_ci(data, "../") { return true }
+    if contains_ascii_ci(data, "/home/") { return true }
+    if contains_ascii_ci(data, "/etc/") { return true }
+    if contains_ascii_ci(data, "/workspace/") { return true }
+    if contains_ascii_ci(data, "baseline/") { return true }
+    if contains_ascii_ci(data, "research/") { return true }
+    if contains_ascii_ci(data, "sealed") { return true }
+    false
+}
+
+priv fn slice_eq_str(b: [u8], s: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    if b.len() != sb.len() {
+        return false
+    }
+    for i in 0..b.len() {
+        if b[i] != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_lower_hex_bytes(b: [u8], min_len: u64, max_len: u64) -> bool {
+    if b.len() < min_len || b.len() > max_len {
+        return false
+    }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_safe_token_bytes(b: [u8], min_len: u64, max_len: u64) -> bool {
+    if b.len() < min_len || b.len() > max_len {
+        return false
+    }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_allowed_kind(b: [u8]) -> bool {
+    slice_eq_str(b, "claim")
+        || slice_eq_str(b, "enqueue")
+        || slice_eq_str(b, "start")
+        || slice_eq_str(b, "cancel")
+        || slice_eq_str(b, "complete")
+        || slice_eq_str(b, "fail")
+        || slice_eq_str(b, "wake")
+        || slice_eq_str(b, "wake_feedback")
+        || slice_eq_str(b, "hibernate")
+        || slice_eq_str(b, "disconnect")
+        || slice_eq_str(b, "reconnect")
+        || slice_eq_str(b, "terminate")
+        || slice_eq_str(b, "mark_unavailable")
+        || slice_eq_str(b, "provider_restart_ack")
+        || slice_eq_str(b, "ack_checkpoint")
+        || slice_eq_str(b, "verify_readiness")
+}
+
+priv fn is_short_ttl_kind(b: [u8]) -> bool {
+    slice_eq_str(b, "wake")
+        || slice_eq_str(b, "wake_feedback")
+        || slice_eq_str(b, "reconnect")
+        || slice_eq_str(b, "provider_restart_ack")
+}
+
+priv fn is_allowed_provider(b: [u8]) -> bool {
+    b.len() == 0
+        || slice_eq_str(b, "local_supervisor")
+        || slice_eq_str(b, "cloud_vm")
+        || slice_eq_str(b, "container_runtime")
+        || slice_eq_str(b, "durable_object")
+}
+
+priv fn is_allowed_outcome(b: [u8]) -> bool {
+    b.len() == 0
+        || slice_eq_str(b, "ok")
+        || slice_eq_str(b, "error")
+        || slice_eq_str(b, "cancelled")
+}
+
+priv fn validate_json_envelope(data: [u8]) -> i32 {
+    validate_json_fields(data) catch {
+        std.Malformed { .. } => 5,
+        std.json.Bad { .. } => 5,
+        std.Overflow { .. } => 5,
+    }
+}
+
+priv fn validate_json_fields(data: [u8]) -> i32 fails { std.Malformed, std.json.Bad, std.Overflow } {
+    std.bytes.validate_utf8(data)?
+    let root = std.json.Cursor.new(data)
+    let .Some(doc) = root.next_doc()? else { return 5 }
+    if !root.at_end() {
+        return 5
+    }
+    let k = doc.kind()?
+    if !(k is std.json.Kind.Object) {
+        return 5
+    }
+
+    let seen_mask: u32 = 0
+    let saw_heartbeat: bool = false
+    let saw_invalid: bool = false
+
+    let has_version: bool = false
+    let has_kind: bool = false
+    let short_ttl: bool = false
+    let has_resource_hash: bool = false
+    let has_principal_hash: bool = false
+    let has_issued_at: bool = false
+    let issued_at: i64 = 0
+    let has_expires_at: bool = false
+    let expires_at: i64 = 0
+    let has_worker_present: bool = false
+    let has_launcher_present: bool = false
+
+    while doc.next_field()? is .Some(f) {
+        let key = f.key_raw
+        let val = f.value
+
+        if slice_eq_str(key, "version") {
+            if (seen_mask & (1u32 << 0)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 0)
+            let v = val.as_i64()?
+            if v != 1 { saw_invalid = true }
+            has_version = true
+        } else if slice_eq_str(key, "kind") {
+            if (seen_mask & (1u32 << 1)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 1)
+            let s = val.as_str_raw()?
+            if slice_eq_str(s, "heartbeat") {
+                saw_heartbeat = true
+            } else if is_allowed_kind(s) {
+                has_kind = true
+                short_ttl = is_short_ttl_kind(s)
+            } else {
+                saw_invalid = true
+            }
+        } else if slice_eq_str(key, "resource_hash") {
+            if (seen_mask & (1u32 << 2)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 2)
+            let s = val.as_str_raw()?
+            if !is_lower_hex_bytes(s, 64, 64) { saw_invalid = true }
+            has_resource_hash = true
+        } else if slice_eq_str(key, "principal_hash") {
+            if (seen_mask & (1u32 << 3)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 3)
+            let s = val.as_str_raw()?
+            if !is_lower_hex_bytes(s, 64, 64) { saw_invalid = true }
+            has_principal_hash = true
+        } else if slice_eq_str(key, "session_id") {
+            if (seen_mask & (1u32 << 4)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 4)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 16, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "op_id") {
+            if (seen_mask & (1u32 << 5)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 5)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 16, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "wake_id") {
+            if (seen_mask & (1u32 << 6)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 6)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 16, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "nonce") {
+            if (seen_mask & (1u32 << 7)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 7)
+            let s = val.as_str_raw()?
+            if !is_lower_hex_bytes(s, 16, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "issued_at") {
+            if (seen_mask & (1u32 << 8)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 8)
+            let v = val.as_i64()?
+            if v < 0 { saw_invalid = true }
+            issued_at = v
+            has_issued_at = true
+        } else if slice_eq_str(key, "expires_at") {
+            if (seen_mask & (1u32 << 9)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 9)
+            let v = val.as_i64()?
+            expires_at = v
+            has_expires_at = true
+        } else if slice_eq_str(key, "expected_epoch") {
+            if (seen_mask & (1u32 << 10)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 10)
+            let v = val.as_i64()?
+            if v < 0 { saw_invalid = true }
+        } else if slice_eq_str(key, "lease_ttl_s") {
+            if (seen_mask & (1u32 << 11)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 11)
+            let v = val.as_i64()?
+            if v < 0 || v > 600 { saw_invalid = true }
+        } else if slice_eq_str(key, "deadline_s") {
+            if (seen_mask & (1u32 << 12)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 12)
+            let v = val.as_i64()?
+            if v < 0 { saw_invalid = true }
+        } else if slice_eq_str(key, "checkpoint_seq") {
+            if (seen_mask & (1u32 << 13)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 13)
+            let v = val.as_i64()?
+            if v < 0 { saw_invalid = true }
+        } else if slice_eq_str(key, "checkpoint_digest") {
+            if (seen_mask & (1u32 << 14)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 14)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 64, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "read_proof_digest") {
+            if (seen_mask & (1u32 << 15)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 15)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 64, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "provider_class") {
+            if (seen_mask & (1u32 << 16)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 16)
+            let s = val.as_str_raw()?
+            if !is_allowed_provider(s) { saw_invalid = true }
+        } else if slice_eq_str(key, "provider_receipt_digest") {
+            if (seen_mask & (1u32 << 17)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 17)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 64, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "reconnect_attempt") {
+            if (seen_mask & (1u32 << 18)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 18)
+            let v = val.as_i64()?
+            if v < 0 || v > 32 { saw_invalid = true }
+        } else if slice_eq_str(key, "worker_present") {
+            if (seen_mask & (1u32 << 19)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 19)
+            let _b = val.as_bool()?
+            has_worker_present = true
+        } else if slice_eq_str(key, "launcher_present") {
+            if (seen_mask & (1u32 << 20)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 20)
+            let _b = val.as_bool()?
+            has_launcher_present = true
+        } else if slice_eq_str(key, "wake_http_status") {
+            if (seen_mask & (1u32 << 21)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 21)
+            let v = val.as_i64()?
+            if v < 0 || v > 599 { saw_invalid = true }
+        } else if slice_eq_str(key, "wake_delivered") {
+            if (seen_mask & (1u32 << 22)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 22)
+            let _b = val.as_bool()?
+        } else if slice_eq_str(key, "wake_retry_after_s") {
+            if (seen_mask & (1u32 << 23)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 23)
+            let v = val.as_i64()?
+            if v < -1 || v > 3600 { saw_invalid = true }
+        } else if slice_eq_str(key, "revision_digest") {
+            if (seen_mask & (1u32 << 24)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 24)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 64, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "request_digest") {
+            if (seen_mask & (1u32 << 25)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 25)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 64, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "receipt_digest") {
+            if (seen_mask & (1u32 << 26)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 26)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_lower_hex_bytes(s, 64, 64) { saw_invalid = true }
+        } else if slice_eq_str(key, "outcome") {
+            if (seen_mask & (1u32 << 27)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 27)
+            let s = val.as_str_raw()?
+            if !is_allowed_outcome(s) { saw_invalid = true }
+        } else if slice_eq_str(key, "kid") {
+            if (seen_mask & (1u32 << 28)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 28)
+            let s = val.as_str_raw()?
+            if !is_safe_token_bytes(s, 1, 32) { saw_invalid = true }
+        } else if slice_eq_str(key, "sig_b64url") {
+            if (seen_mask & (1u32 << 29)) != 0 { saw_invalid = true }
+            seen_mask = seen_mask | (1u32 << 29)
+            let s = val.as_str_raw()?
+            if s.len() != 0 && !is_safe_token_bytes(s, 32, 1024) { saw_invalid = true }
+        } else {
+            saw_invalid = true
+        }
+    }
+
+    if saw_heartbeat {
+        return 4
+    }
+    if saw_invalid
+        || !has_version
+        || !has_kind
+        || !has_resource_hash
+        || !has_principal_hash
+        || !has_issued_at
+        || !has_expires_at
+        || !has_worker_present
+        || !has_launcher_present
+    {
+        return 5
+    }
+    if expires_at <= issued_at {
+        return 5
+    }
+    let max_ttl: i64 = if short_ttl { 120 } else { 300 }
+    let ttl: i64 = expires_at.checked_sub(issued_at)?
+    if ttl > max_ttl {
+        return 5
+    }
+    0
+}
