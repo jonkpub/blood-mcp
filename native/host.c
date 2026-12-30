@@ -347,27 +347,31 @@ static int bind_json_params(sqlite3_stmt *stmt, const char *json, size_t json_n)
         }
         if (json[i] == '"') {
             i++;
-            char tmp[8192];
+            size_t cap = json_n + 1;
+            char *tmp = (char *)malloc(cap);
+            if (!tmp) return -1;
             size_t t = 0;
             while (i < json_n && json[i] != '"') {
                 if (json[i] == '\\') {
                     i++;
-                    if (i >= json_n) return -1;
+                    if (i >= json_n) { free(tmp); return -1; }
                     char c = json[i];
                     if (c == '"' || c == '\\' || c == '/') tmp[t++] = c;
                     else if (c == 'n') tmp[t++] = '\n';
                     else if (c == 't') tmp[t++] = '\t';
                     else if (c == 'r') tmp[t++] = '\r';
-                    else return -1;
+                    else { free(tmp); return -1; }
                 } else {
                     tmp[t++] = json[i];
                 }
-                if (t >= sizeof tmp) return -1;
+                if (t >= cap) { free(tmp); return -1; }
                 i++;
             }
-            if (i >= json_n || json[i] != '"') return -1;
+            if (i >= json_n || json[i] != '"') { free(tmp); return -1; }
             i++;
-            if (sqlite3_bind_text(stmt, idx++, tmp, (int)t, SQLITE_TRANSIENT) != SQLITE_OK) return -1;
+            int bind_rc = sqlite3_bind_text(stmt, idx++, tmp, (int)t, SQLITE_TRANSIENT);
+            free(tmp);
+            if (bind_rc != SQLITE_OK) return -1;
             expect_value = 0;
             continue;
         }

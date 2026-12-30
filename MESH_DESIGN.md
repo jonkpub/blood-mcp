@@ -15,8 +15,14 @@ time, nonce, session and transition-specific fences. State changes and successfu
 request nonces commit together. Replay restores a compatible checkpoint and
 contiguous events. The database is trusted, with no tamper-proof log or migration
 from earlier prototypes. The mailbox retains at most 64 operations including
-settled ones. Event history, native SQL result size and storage retention still
-need operational limits and compaction before sustained use.
+settled ones. `mesh_compact` atomically checkpoints state (bounded by
+`MESH_MAX_CHECKPOINT_BYTES` = 200 KB), prunes expired nonces, and deletes
+`mesh_events` rows at or below `seq - keep_tail` while preserving SQLite
+`AUTOINCREMENT` monotonicity and `mesh_settled_ops` uniqueness. `mesh_wake`
+replays events in bounded pages (`MESH_WAKE_PAGE_LIMIT` = 32) and fails
+closed on incompatible checkpoints once compaction has pruned earlier rows.
+Compaction is disabled on observation-bound fixtures. The database remains
+trusted local state with no tamper-proof log or cross-version migration.
 
 A signed holder request alone cannot make the session ready. Raw requests
 fail closed. The optional launcher gate checks both the owner's Ed25519

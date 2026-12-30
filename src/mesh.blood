@@ -8,6 +8,8 @@ namespace blood_mcp
 pub const MESH_SCHEMA_VERSION: u64 = 1
 pub const MESH_LAYOUT_VERSION: u64 = 5
 pub const MESH_MAX_MAILBOX: u64 = 64
+pub const MESH_WAKE_PAGE_LIMIT: i64 = 32
+pub const MESH_MAX_CHECKPOINT_BYTES: u64 = 200_000
 pub const MESH_MAX_TTL_S: i64 = 300
 pub const MESH_WAKE_MAX_TTL_S: i64 = 120
 pub const MESH_MAX_CLOCK_SKEW_S: i64 = 30
@@ -231,6 +233,15 @@ pub struct MeshStepResult {
     pub retry_after_ms: i64
     pub next_alarm_ms: i64
     pub receipt: Option<MeshReceipt>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshCompactionResult {
+    pub checkpoint_seq: u64
+    pub checkpoint_digest: str
+    pub pruned_events: u64
+    pub retained_events: u64
+    pub retained_nonces: u64
 }
 
 pub struct MeshPolicy {
@@ -758,6 +769,7 @@ pub fn mesh_open(
     sqlite_exec(db, "CREATE UNIQUE INDEX IF NOT EXISTS uniq_mesh_settle ON mesh_events (settle_principal, settle_op_id) WHERE settle_op_id IS NOT NULL", "[]")?
     sqlite_exec(db, "CREATE TABLE IF NOT EXISTS mesh_checkpoints (id INTEGER PRIMARY KEY CHECK (id = 1), layout_version INTEGER NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL)", "[]")?
     sqlite_exec(db, "CREATE TABLE IF NOT EXISTS mesh_nonces (principal_hash TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (principal_hash, nonce))", "[]")?
+    sqlite_exec(db, "CREATE TABLE IF NOT EXISTS mesh_settled_ops (principal_hash TEXT NOT NULL, op_id TEXT NOT NULL, PRIMARY KEY (principal_hash, op_id))", "[]")?
     MeshCoordinator {
         db,
         resource_hash: mesh_resource_hash(resource)?,
@@ -785,14 +797,26 @@ pub fn mesh_wake(db: i64) -> MeshState needs { Native } fails { Rejected } {
             after_seq = cp_rows[0].seq
         }
     }
-    let tail_params = "[$after_seq]"
-    let ev_raw = sqlite_query(db, "SELECT seq, payload FROM mesh_events WHERE seq > ? ORDER BY seq ASC", tail_params)?
-    let ev_rows = std.json.decode<Vec<MeshEventRow>>(ev_raw) catch { _ => fail reject("corrupt mesh event log") }
-    for row in ev_rows {
-        require(row.seq.to_u64() == st.seq + 1, "mesh event gap")?
-        let ev = std.json.decode<MeshEventPayload>(row.payload) catch { _ => fail reject("corrupt mesh event payload") }
-        st = mesh_reduce(st, row.seq.to_u64(), ev)
+    let had_incompatible_cp = cp_rows.len() == 1 && after_seq == 0 && cp_rows[0].seq > 0
+    let limit = MESH_WAKE_PAGE_LIMIT
+    while true {
+        let tail_params = "[$after_seq,$limit]"
+        let ev_raw = sqlite_query(db, "SELECT seq, payload FROM mesh_events WHERE seq > ? ORDER BY seq ASC LIMIT ?", tail_params)?
+        let ev_rows = std.json.decode<Vec<MeshEventRow>>(ev_raw) catch { _ => fail reject("corrupt mesh event log") }
+        if ev_rows.len() == 0 {
+            break
+        }
+        for row in ev_rows {
+            require(row.seq.to_u64() == st.seq + 1, "mesh event gap")?
+            let ev = std.json.decode<MeshEventPayload>(row.payload) catch { _ => fail reject("corrupt mesh event payload") }
+            st = mesh_reduce(st, row.seq.to_u64(), ev)
+            after_seq = row.seq
+        }
+        if ev_rows.len().to_i64() < limit {
+            break
+        }
     }
+    require(!(had_incompatible_cp && st.seq == 0), "incompatible checkpoint after compaction")?
     st
 }
 
@@ -803,6 +827,7 @@ pub fn mesh_save_checkpoint(db: i64, st: MeshState) -> str needs { Native } fail
         state: st.clone(),
     }
     let payload = std.json.encode(cp)
+    require(payload.len() <= MESH_MAX_CHECKPOINT_BYTES, "checkpoint payload too large")?
     let digest = sha256_hex(std.bytes.of_str(payload))?
     let lv = MESH_LAYOUT_VERSION.to_i64()
     let sq = st.seq.to_i64()
@@ -811,6 +836,56 @@ pub fn mesh_save_checkpoint(db: i64, st: MeshState) -> str needs { Native } fail
     params.push("]")
     sqlite_exec(db, "INSERT OR REPLACE INTO mesh_checkpoints (id, layout_version, seq, payload) VALUES (1, ?, ?, ?)", params)?
     digest
+}
+
+priv fn mesh_count_query(db: i64, sql: str, params: str) -> u64 needs { Native } fails { Rejected } {
+    let raw = sqlite_query(db, sql, params)?
+    let rows = std.json.decode<Vec<MeshCountRow>>(raw) catch { _ => fail reject("count query failed") }
+    require(rows.len() == 1 && rows[0].n >= 0, "count query failed")?
+    rows[0].n.to_u64()
+}
+
+priv fn mesh_compact_tx(db: i64, now_s: i64, keep_tail: u64) -> MeshCompactionResult needs { Native } fails { Rejected } {
+    let st = mesh_wake(db)?
+    sqlite_exec(db, "DELETE FROM mesh_nonces WHERE expires_at <= ?", "[$now_s]")?
+    let cp_digest = mesh_save_checkpoint(db, st.clone())?
+    let prune_through: u64 = if st.seq > keep_tail { st.seq - keep_tail } else { 0 }
+    let pruned_events: u64 = 0
+    if prune_through > 0 {
+        let pt = prune_through.to_i64()
+        pruned_events = mesh_count_query(db, "SELECT COUNT(*) AS n FROM mesh_events WHERE seq <= ?", "[$pt]")?
+        sqlite_exec(db, "DELETE FROM mesh_events WHERE seq <= ?", "[$pt]")?
+    }
+    let retained_events = mesh_count_query(db, "SELECT COUNT(*) AS n FROM mesh_events", "[]")?
+    let retained_nonces = mesh_count_query(db, "SELECT COUNT(*) AS n FROM mesh_nonces", "[]")?
+    MeshCompactionResult {
+        checkpoint_seq: st.seq,
+        checkpoint_digest: cp_digest,
+        pruned_events,
+        retained_events,
+        retained_nonces,
+    }
+}
+
+/// Atomically checkpoints current durable state, prunes expired nonces, and deletes
+/// `mesh_events` rows at or below `seq - keep_tail` while preserving SQLite AUTOINCREMENT
+/// monotonicity and `mesh_settled_ops` uniqueness. Disabled on observation-bound fixtures.
+pub fn mesh_compact(coord: MeshCoordinator, now_s: i64, keep_tail: u64) -> MeshCompactionResult needs { Native } fails { Rejected } {
+    require(coord.binding.len() == 0, "compaction disabled on observation fixture")?
+    sqlite_exec(coord.db, "BEGIN IMMEDIATE", "[]")?
+    let res = mesh_compact_tx(coord.db, now_s, keep_tail) catch {
+        err => {
+            let _ = Native.sqlite_exec(coord.db, std.bytes.of_str("ROLLBACK"), std.bytes.of_str("[]"))
+            fail err
+        }
+    }
+    sqlite_exec(coord.db, "COMMIT", "[]") catch {
+        err => {
+            let _ = Native.sqlite_exec(coord.db, std.bytes.of_str("ROLLBACK"), std.bytes.of_str("[]"))
+            fail err
+        }
+    }
+    res
 }
 
 priv fn mesh_append_event(db: i64, ev: MeshEventPayload, is_settle: bool) -> u64 needs { Native } fails { Rejected } {
@@ -829,6 +904,14 @@ priv fn mesh_append_event(db: i64, ev: MeshEventPayload, is_settle: bool) -> u64
     }
     params.push("]")
     sqlite_exec(db, "INSERT INTO mesh_events (kind, payload, settle_principal, settle_op_id) VALUES (?, ?, ?, ?)", params)?
+    if is_settle {
+        let sp = "["
+        sp.push(std.json.encode(ev.principal_hash.clone()))
+        sp.push(",")
+        sp.push(std.json.encode(ev.op_id.clone()))
+        sp.push("]")
+        sqlite_exec(db, "INSERT INTO mesh_settled_ops (principal_hash, op_id) VALUES (?, ?)", sp)?
+    }
     let row_raw = sqlite_query(db, "SELECT MAX(seq) AS n FROM mesh_events", "[]")?
     let rows = std.json.decode<Vec<MeshCountRow>>(row_raw) catch { _ => fail reject("event seq unavailable") }
     require(rows.len() == 1 && rows[0].n > 0, "event seq unavailable")?
