@@ -488,7 +488,7 @@ pub fn handle_rpc_ex(mut rt: Runtime, payload: str) -> RpcHttp needs { std.sys.F
             }
             .ReadResource(request) => {
                 let body = read_resource(rt, request.uri) catch { _ => "{\"error\":\"not found\"}" }
-                let _ = session.reply_resource_contents(request.id, [.Text { uri: request.uri, mime_type: .Some("text/plain"), text: body }])
+                try { let _ = session.reply_resource_contents(request.id, [.Text { uri: request.uri, mime_type: .Some("text/plain"), text: body }])? } catch { _ => () }
             }
             .ListResources(request) => {
                 let _ = session.reply_resources(request.id, resource_page(rt, request.cursor))

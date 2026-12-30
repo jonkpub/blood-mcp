@@ -510,7 +510,7 @@ pub fn mesh_state_empty() -> MeshState {
     }
 }
 
-/// Pure deterministic event reducer (minimal Blood 0.0.26 design).
+/// Pure deterministic event reducer (minimal Blood 0.0.28 design).
 /// Neither spawn (`lease_claimed` / `running`), wake delivery (`session_woke` / `delivered`),
 /// reconnect (`session_reconnected`), nor restart (`provider_restarted`) sets `live_ready`
 /// or resets wake/reconnect retry budgets; ONLY `readiness_verified` after an authenticated

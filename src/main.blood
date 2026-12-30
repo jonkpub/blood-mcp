@@ -133,7 +133,7 @@ priv fn run_stdio(state: str, home: str, label: str, allow_write: bool) -> u8 ne
             }
             .ReadResource(request) => {
                 let body = read_stdio_resource(rt, request.uri) ?? ""
-                let _ = session.reply_resource_contents(request.id, [.Text { uri: request.uri, mime_type: .Some("text/plain"), text: body }])
+                try { let _ = session.reply_resource_contents(request.id, [.Text { uri: request.uri, mime_type: .Some("text/plain"), text: body }])? } catch { _ => () }
             }
             .ListResources(request) => {
                 let _ = session.reply_resources(request.id, stdio_resources(rt))
