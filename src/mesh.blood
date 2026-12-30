@@ -707,11 +707,14 @@ pub fn mesh_pending_effects(st: MeshState) -> Vec<MeshMailboxItem> {
 /// Reconciles live worker in-flight op_ids against durable actor state.
 /// Any op_id that is cancelled, settled, or owned by a newer epoch must be aborted.
 pub fn mesh_reconcile_inflight(st: MeshState, worker_epoch: u64, active_ops: Vec<str>, now_s: i64) -> Vec<str> {
+    if !mesh_is_ready(st, now_s) || st.epoch != worker_epoch {
+        return active_ops.clone()
+    }
     let to_cancel = Vec.new<str>()
     for op_id in active_ops {
         let keep = false
         for item in st.mailbox {
-            if mesh_is_ready(st.clone(), now_s) && (item.deadline_s == 0 || now_s < item.deadline_s) && item.principal_hash == st.holder && item.op_id == op_id && item.state == "in_flight" && item.claim_epoch == worker_epoch && st.epoch == worker_epoch {
+            if (item.deadline_s == 0 || now_s < item.deadline_s) && item.principal_hash == st.holder && item.op_id == op_id && item.state == "in_flight" && item.claim_epoch == worker_epoch {
                 keep = true
             }
         }

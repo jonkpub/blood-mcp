@@ -161,7 +161,7 @@ pub fn oci_docker_args(work_dir: str, blood_dir: str, image: str, args: Vec<str>
 
 pub fn oci_sandbox_preflight(image: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     if !oci_image_ok(image) { return false }
-    if !(std.sys.Fs.exists("/usr/bin/docker") catch { _ => false }) { return false }
+    if !(std.sys.Fs.exists("/usr/bin/docker") catch { std.sys.IoError { .. } => false }) { return false }
 
     let cmd = std.sys.command("/usr/bin/docker")
     std.sys.arg(mut cmd, "run")
@@ -187,7 +187,10 @@ pub fn oci_sandbox_preflight(image: str) -> bool needs { std.sys.Process, std.sy
     cmd.env = .Some(["PATH=/usr/bin:/bin"])
     std.sys.timeout(mut cmd, OCI_PREFLIGHT_TIMEOUT_NS)
 
-    let out = std.sys.Process.run(cmd) catch { _ => return false }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
     if out.timed_out { return false }
     match out.status {
         .Code { code } => code == 0
@@ -217,7 +220,7 @@ priv fn oci_docker_command(work_dir: str, blood_dir: str, image: str, args: Vec<
 
 pub fn oci_run_blood(work_dir: str, blood_dir: str, image: str, args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
     let cmd = oci_docker_command(work_dir, blood_dir, image, args, timeout_ns)?
-    require(std.sys.Fs.exists("/usr/bin/docker") catch { _ => false }, "execution sandbox unavailable")?
+    require(std.sys.Fs.exists("/usr/bin/docker") catch { std.sys.IoError { .. } => false }, "execution sandbox unavailable")?
 
     let out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { kind, .. } => {

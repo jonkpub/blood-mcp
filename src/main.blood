@@ -47,6 +47,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net,
             0
         } else if mode == "migrate" || mode == "migrate-dry-run" || mode == "rollback" || mode == "export" || mode == "import" || mode == "import-dry-run" || mode == "health" {
             run_migrate(state, home, mode, args) ?? 1
+        } else if mode == "staging-verify" {
+            run_staging_verify(state, args)
+        } else if mode == "provider-restart" {
+            run_provider_restart(state, args)
         } else if mode == "archive" || mode == "gc" || mode == "backup" || mode == "restore" || mode == "audit-verify" || mode == "merge-preview" || mode == "merge-approve" {
             run_owner_maint(state, home, mode, args)
         } else {
@@ -363,4 +367,152 @@ priv fn owner_merge(store: Store, label: str, approve: bool) -> str needs { std.
     s.push(std.json.encode(conflicts))
     s.push("}")
     s
+}
+
+priv fn flag_value(args: Vec<str>, name: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name { return args[i + 1].clone() }
+        i += 1
+    }
+    ""
+}
+
+priv fn run_staging_verify(state: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Native } {
+    if args.len() > 2 && args[2].len() > 0 {
+        let manifest = staging_create_reviewed_manifest(
+            args[2],
+            "staging-project",
+            "https://staging.invalid/mcp",
+            "StagingReader",
+            "staging-peer-01",
+        ) catch { err => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        } }
+        write_private_text(join_path(state, "staging-manifest.json"), manifest) catch { err => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        } }
+    }
+    let report = staging_verify_read_only_auth(
+        join_path(state, "staging-auth-check"),
+        "https://issuer.staging.invalid",
+        "https://staging.invalid/mcp",
+        "StagingReader",
+        "sub-staging-reader",
+        "client-staging-reader",
+        "stg1",
+        "baseline/",
+        "baseline/placeholder.md",
+        "research/secret.md",
+    ) catch { err => {
+        std.sys.Stdio.eprintln(err.message)
+        return 1
+    } }
+    std.sys.Stdio.write_out(std.json.encode(report)) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+    0
+}
+
+priv fn run_provider_restart(state: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let _ = state
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: blood-mcp provider-restart STATE SPEC_JSON [--container IMAGE NAME]")
+        return 1
+    }
+    let raw_bytes = read_private(args[2], 16_384) catch { err => {
+        std.sys.Stdio.eprintln(err.message)
+        return 1
+    } }
+    let raw = bytes_to_str(raw_bytes) catch { err => {
+        std.sys.Stdio.eprintln(err.message)
+        return 1
+    } }
+    let spec = std.json.decode<ProviderRestartSpec>(raw) catch { _ => {
+        std.sys.Stdio.eprintln("invalid provider restart spec")
+        return 1
+    } }
+    let outcome = if spec.provider_class == "local_supervisor" {
+        provider_restart_local(spec) catch { err => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        } }
+    } else if spec.provider_class == "container_runtime" {
+        let image = ""
+        let name = ""
+        let i: u64 = 3
+        while i + 2 < args.len() {
+            if args[i] == "--container" {
+                image = args[i + 1].clone()
+                name = args[i + 2].clone()
+            }
+            i += 1
+        }
+        let _ = provider_docker_restart_args(image, name, []) catch { err => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        } }
+        provider_restart_container(spec, image, name, []) catch { err => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        } }
+    } else {
+        std.sys.Stdio.eprintln("unsupported provider_class")
+        return 1
+    }
+    let ack_key_path = flag_value(args, "--ack-key")
+    let principal = flag_value(args, "--principal")
+    if ack_key_path.len() > 0 && principal.len() > 0 {
+        let resource_hash = flag_value(args, "--resource-hash")
+        let kid = flag_value(args, "--kid")
+        let epoch = std.num.parse_u64(flag_value(args, "--epoch")) ?? 0
+        let pem_bytes = read_private(ack_key_path, 8_192) catch { err => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        } }
+        let pem = bytes_to_str(pem_bytes) catch { err => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        } }
+        let rnd = std.bytes.Bytes.zeroed(16)
+        let rnd_sl = rnd.slice_mut(0, 16)
+        if Native.rand_bytes(mut rnd_sl) != 0 {
+            std.sys.Stdio.eprintln("rng failed")
+            return 1
+        }
+        let nonce = hex_of(rnd_sl)
+        let coord = MeshCoordinator {
+            db: 0,
+            resource_hash,
+            coord_kid: kid.clone(),
+            coord_priv_pem: "",
+            coord_pub_pem: "",
+            principals: [],
+            binding: "",
+            policy: MeshPolicy { compiled: .None },
+        }
+        let ack = provider_build_restart_ack(
+            coord,
+            principal,
+            pem,
+            kid,
+            nonce,
+            outcome,
+            epoch,
+            spec.checkpoint_seq,
+            spec.checkpoint_digest,
+            30,
+            spec.now_s,
+        ) catch { err => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        } }
+        std.sys.Stdio.write_out(ack) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+        return 0
+    }
+    std.sys.Stdio.write_out(std.json.encode(outcome)) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+    0
 }

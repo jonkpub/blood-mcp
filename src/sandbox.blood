@@ -10,7 +10,7 @@ pub struct ExecArgs {
 }
 
 pub fn isolation_available() -> bool needs { std.sys.Process, std.sys.Fs } {
-    if !(std.sys.Fs.exists("/usr/bin/unshare") catch { _ => false }) { return false }
+    if !(std.sys.Fs.exists("/usr/bin/unshare") catch { std.sys.IoError { .. } => false }) { return false }
     let cmd = std.sys.command("/usr/bin/unshare")
     std.sys.arg(mut cmd, "--user")
     std.sys.arg(mut cmd, "--map-root-user")
@@ -21,7 +21,10 @@ pub fn isolation_available() -> bool needs { std.sys.Process, std.sys.Fs } {
     std.sys.arg(mut cmd, "/usr/bin/true")
     cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=/nonexistent"])
     std.sys.timeout(mut cmd, 2_000_000_000)
-    let out = std.sys.Process.run(cmd) catch { _ => return false }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
     match out.status {
         .Code(0) => true
         _ => false

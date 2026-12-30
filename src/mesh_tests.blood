@@ -1237,7 +1237,7 @@ test "mesh_compact atomically checkpoints, prunes old events and expired nonces,
             std.text.push_u64(mut t, i)
             test_hex64(t) catch { e => fail e }
         }
-        let res = run_settled_op(coord, p1_hash.clone(), p1_priv.clone(), "k-p1", op_id, np, rev.clone(), req_dig, rcpt_dig, now) catch { e => fail e }
+        let res = run_settled_op(coord, p1_hash, p1_priv, "k-p1", op_id, np, rev, req_dig, rcpt_dig, now) catch { e => fail e }
         if i == 0 {
             if res.receipt is .Some(rcpt) {
                 first_rcpt_sig = rcpt.sig_b64url
@@ -1357,12 +1357,12 @@ test "mesh_wake fails closed on incompatible checkpoint after compaction and han
         std.text.push_u64(mut t_rcpt, i)
         let _ = run_settled_op(
             coord,
-            p1_hash.clone(),
-            p1_priv.clone(),
+            p1_hash,
+            p1_priv,
             "k-p1",
             op_id,
             np,
-            rev.clone(),
+            rev,
             test_hex64(t_req) catch { e => fail e },
             test_hex64(t_rcpt) catch { e => fail e },
             now,

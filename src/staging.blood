@@ -1,6 +1,6 @@
 namespace blood_mcp
 
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct StagingAuthReport {
     pub state_dir: str
     pub valid_subject: str
