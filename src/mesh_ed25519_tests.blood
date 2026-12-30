@@ -1,0 +1,157 @@
+namespace blood_mcp
+
+priv fn wake_verify_err(
+    signed: SignedWakeIntent,
+    expected_session: str,
+    expected_signer: str,
+    peer_id: str,
+    server_id: str,
+    expected_checkpoint: u64,
+    now_s: u64,
+) -> str needs { Native } {
+    let _ = verify_ed25519_wake_intent(
+        signed,
+        expected_session,
+        expected_signer,
+        peer_id,
+        server_id,
+        expected_checkpoint,
+        now_s,
+    ) catch {
+        err => return err.message,
+    }
+    ""
+}
+
+test "ed25519 wake intent matches cross-language dev session.rs vector byte-for-byte" {
+  provide { Native } {
+    // Generated independently with Node 22 crypto (Ed25519 seed = 0x42 * 32) over
+    // b"blood-mcp-wake-v1\0" + compact JSON matching `iroh-adapter/src/session.rs`.
+    let principal = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+    let peer = "1111111111111111111111111111111111111111111111111111111111111111"
+    let server = "2222222222222222222222222222222222222222222222222222222222222222"
+    let sess = "0123456789abcdef0123456789abcdef"
+    let sig = "2804c927bcb18fb7b918747123926452eb8831000d7861e3d1989ae0422273f49ae8ff69d9896aac49e1ebf2527691278de417ea3fac8c163e8389f4a04d4503"
+    let expected_digest = "24bec1dabe1cc344b2f5ffe708cd9fe117e3564008825b0e0cc5d8108f6ca463"
+
+    let intent = WakeIntent {
+        session: sess.clone(),
+        principal: principal.clone(),
+        operation: "fedcba9876543210fedcba9876543210",
+        action: "reconnect",
+        epoch: 2,
+        checkpoint: 7,
+        nonce: "aabbccddeeff00112233445566778899",
+        expires: 1_700_000_120,
+    }
+    let got_digest = verify_ed25519_wake_intent(
+        SignedWakeIntent { intent: intent.clone(), signature: sig.clone() },
+        sess.clone(),
+        principal.clone(),
+        peer.clone(),
+        server.clone(),
+        7,
+        1_700_000_000,
+    ) catch { e => fail e }
+    assert got_digest == expected_digest
+
+    // Tampering checkpoint fails closed
+    let tampered = intent.clone()
+    tampered.checkpoint = 8
+    assert wake_verify_err(
+        SignedWakeIntent { intent: tampered, signature: sig.clone() },
+        sess.clone(),
+        principal.clone(),
+        peer,
+        server,
+        8,
+        1_700_000_000,
+    ) == "ed25519 signature verification failed"
+  }
+}
+
+test "ed25519 wake intent enforces peer/server separation, 120s ttl, restore checkpoint, and hex rules" {
+  provide { Native } {
+    let (seed, pubk) = ed25519_keygen_hex() catch { e => fail e }
+    let peer = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let server = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let sess = "0123456789abcdef0123456789abcdef"
+    let base_now: u64 = 1_700_000_000
+
+    let intent = WakeIntent {
+        session: sess.clone(),
+        principal: pubk.clone(),
+        operation: "11112222333344445555666677778888",
+        action: "reconnect",
+        epoch: 1,
+        checkpoint: 7,
+        nonce: "9999aaaabbbbccccddddeeeeffff0000",
+        expires: base_now + 120,
+    }
+    let sig = ed25519_sign_wake_intent(intent.clone(), seed.clone()) catch { e => fail e }
+
+    // Valid round-trip
+    let d = verify_ed25519_wake_intent(
+        SignedWakeIntent { intent: intent.clone(), signature: sig.clone() },
+        sess.clone(),
+        pubk.clone(),
+        peer.clone(),
+        server.clone(),
+        7,
+        base_now,
+    ) catch { e => fail e }
+    assert is_hex64(d)
+
+    // Principal must differ from peer and server
+    assert wake_verify_err(
+        SignedWakeIntent { intent: intent.clone(), signature: sig.clone() },
+        sess.clone(), pubk.clone(), pubk.clone(), server.clone(), 7, base_now,
+    ) == "signer must be distinct from peer and server"
+    assert wake_verify_err(
+        SignedWakeIntent { intent: intent.clone(), signature: sig.clone() },
+        sess.clone(), pubk.clone(), peer.clone(), pubk.clone(), 7, base_now,
+    ) == "signer must be distinct from peer and server"
+
+    // TTL > 120s rejected
+    let long_ttl = intent.clone()
+    long_ttl.expires = base_now + 121
+    let long_sig = ed25519_sign_wake_intent(long_ttl.clone(), seed.clone()) catch { e => fail e }
+    assert wake_verify_err(
+        SignedWakeIntent { intent: long_ttl, signature: long_sig },
+        sess.clone(), pubk.clone(), peer.clone(), server.clone(), 7, base_now,
+    ) == "wake intent expired or ttl exceeds 120s"
+
+    // `restore` with checkpoint == 0 rejected
+    let bad_restore = intent.clone()
+    bad_restore.action = "restore"
+    bad_restore.checkpoint = 0
+    let rs_sig = ed25519_sign_wake_intent(bad_restore.clone(), seed.clone()) catch { e => fail e }
+    assert wake_verify_err(
+        SignedWakeIntent { intent: bad_restore, signature: rs_sig },
+        sess.clone(), pubk.clone(), peer.clone(), server.clone(), 0, base_now,
+    ) == "no durable checkpoint"
+
+    // Epoch == 0 rejected
+    let zero_epoch = intent.clone()
+    zero_epoch.epoch = 0
+    let ze_sig = ed25519_sign_wake_intent(zero_epoch.clone(), seed) catch { e => fail e }
+    assert wake_verify_err(
+        SignedWakeIntent { intent: zero_epoch, signature: ze_sig },
+        sess.clone(), pubk.clone(), peer.clone(), server.clone(), 7, base_now,
+    ) == "invalid epoch"
+
+    // Uppercase hex session rejected
+    let upper = intent.clone()
+    upper.session = "0123456789ABCDEF0123456789abcdef"
+    assert wake_verify_err(
+        SignedWakeIntent { intent: upper, signature: sig.clone() },
+        "0123456789ABCDEF0123456789abcdef", pubk.clone(), peer.clone(), server.clone(), 7, base_now,
+    ) == "invalid session id"
+
+    // Wrong signature length rejected
+    assert wake_verify_err(
+        SignedWakeIntent { intent, signature: "abcd" },
+        sess, pubk, peer, server, 7, base_now,
+    ) == "invalid hex length"
+  }
+}

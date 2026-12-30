@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "blood-mesh-wake-staging",
+  "main": "src/staging.ts",
+  "compatibility_date": "2026-01-01",
+  "observability": {
+    "enabled": false,
+    "traces": {
+      "enabled": false
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MESH_WAKE",
+        "class_name": "BloodMeshWakeStagingDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "BloodMeshWakeStagingDO"
+      ]
+    }
+  ],
+  "workers_dev": false,
+  "preview_urls": false
+}

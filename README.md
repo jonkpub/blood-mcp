@@ -1,14 +1,15 @@
 # Blood MCP (sanitized public reference)
 
-A project-scoped MCP bridge for reviewing files and coordinating agents. This repository is implemented in **Blood 0.0.26** with a vendored **PsychoScript 0.21.0** Blood runtime used only as a confined policy/review interpreter. It contains bridge code and two synthetic placeholder documents. It includes **no live workspace, project source, training data, credentials, agent chat history, or evaluation results**.
+A project-scoped MCP bridge for reviewing files and coordinating agents. This repository is implemented in **Blood 0.0.28** with a vendored **PsychoScript 0.21.0** Blood runtime used only as a confined policy/review interpreter. It contains bridge code and two synthetic placeholder documents. It includes **no live workspace, project source, training data, credentials, agent chat history, or evaluation results**.
 
 ## Capabilities
 
 - MCP tools for synthetic artifacts, virtual workspace listing/history/read/search/apply, dry-run preview, diff, revert, text-only symbol/caller/diagnostic review, agent status, and isolated guidance.
-- Owner-local project registration, versioned migration/rollback, Blood 0.0.26 compiler diagnostics/docs, AGENTS.md review, scoped event feeds, and disabled execution tools pending verified isolation.
+- Owner-local project registration, versioned migration/rollback, Blood 0.0.28 compiler diagnostics/docs, AGENTS.md review, scoped event feeds, and fail-closed opt-in OCI sandboxing for `blood_test` / `blood_build` (disabled by default unless `BLOOD_MCP_OCI_SANDBOX=1`, a valid `BLOOD_MCP_OCI_IMAGE`, and a passing Docker preflight are present).
 - Atomic multi-file edits on **per-client review branches**, conditioned on revision and file hashes. Immutable synthetic baseline (`main`), bounded storage/history, rejected traversal and symlinks.
-- Owner-local coordinator CLI. Guidance is bounded and idempotent. Submitting client labels are visible only to the coordinator.
+- Owner-local coordinator CLI, including `staging-verify` and `provider-restart` (`local_supervisor`, `container_runtime --container IMAGE NAME`, optional RS256-signed `provider_restart_ack`). Guidance is bounded and idempotent; submitting client labels are visible only to the coordinator.
 - Local STDIO with bounded framing (512 KiB). Loopback Streamable HTTP with RS256 access tokens, Host/Origin checks, duplicate-header rejection, and per-tool scopes.
+- Mesh coordination prototype ([MESH_DESIGN.md](MESH_DESIGN.md)) and observation gate ([OBSERVATION.md](OBSERVATION.md)) with native OpenSSL 3 Ed25519 (`EVP_PKEY_ED25519`) wake-intent verification, atomic SQLite checkpoint compaction (`mesh_compact`), a freestanding Blood `0.0.28` WASM DO kernel in `mesh-do/blood-kernel/` (`caps: []`, 0 host imports), and an isolated staging Worker/DO in `mesh-do/src/staging.ts` (`mesh-do/wrangler.staging.jsonc`), while `mesh-do/src/index.ts` remains the local prototype.
 
 This is a reference, not a production-hosted service. Register real project data privately on an authorized owner-controlled deployment.
 
@@ -16,14 +17,14 @@ This is a reference, not a production-hosted service. Register real project data
 
 | Component | Version |
 |---|---|
-| Blood | 0.0.26 |
+| Blood | 0.0.28 |
 | PsychoScript Blood runtime | 0.21.0 (vendored, MIT) |
 | MCP protocol | 2026-07-28 plus handshake 2025-11-25 / 2025-06-18 via Blood `pkg/mcp` |
-| RS256 / SHA-256 | OpenSSL 3 via FFI (see [CRYPTO.md](CRYPTO.md)) |
+| RS256 / Ed25519 / SHA-256 | OpenSSL 3 via FFI (see [CRYPTO.md](CRYPTO.md)) |
 
 ## Build and test
 
-Requires Blood 0.0.26, Clang, Git, OpenSSL development headers, and SQLite development headers.
+Requires Blood 0.0.28, Clang, Git, OpenSSL development headers, and SQLite development headers.
 
 ```sh
 blood pkg fetch
@@ -71,7 +72,7 @@ Accepted guidance may be rejected or cancelled. If the reviewed revision is stal
 
 Owner maintenance: `./blood-mcp archive STATE`, `./blood-mcp gc STATE`, `./blood-mcp backup STATE`, `./blood-mcp restore STATE [BACKUP]`, `./blood-mcp audit-verify STATE`, `./blood-mcp merge-preview STATE ClientA`, and `./blood-mcp merge-approve STATE ClientA`.
 
-Owner registration and cutover: `./blood-mcp register STATE MANIFEST`, `./blood-mcp migrate-dry-run STATE`, `./blood-mcp migrate STATE`, `./blood-mcp rollback STATE`, and `./blood-mcp health STATE`. See [DEPLOY.md](DEPLOY.md) and [RELEASE.md](RELEASE.md). Whole-store portable export/import is deliberately unavailable; use owner-reviewed file transfer to a fresh state. Execution tools remain disabled. Legacy unanchored audit state is not automatically adopted.
+Owner registration, cutover, and staging: `./blood-mcp register STATE MANIFEST`, `./blood-mcp migrate-dry-run STATE`, `./blood-mcp migrate STATE`, `./blood-mcp rollback STATE`, `./blood-mcp health STATE`, `./blood-mcp staging-verify STATE [SOURCE_DIR]`, and `./blood-mcp provider-restart STATE SPEC_JSON [--container IMAGE NAME] [--ack-key PEM --principal PRINCIPAL --resource-hash HASH --kid KID --epoch EPOCH]`. See [DEPLOY.md](DEPLOY.md) and [RELEASE.md](RELEASE.md). Whole-store portable export/import is deliberately unavailable; use owner-reviewed file transfer to a fresh state. Execution tools (`blood_test`, `blood_build`) remain disabled by default and fail closed unless `BLOOD_MCP_OCI_SANDBOX=1`, a valid `BLOOD_MCP_OCI_IMAGE`, and a passing Docker preflight (`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user=65534:65534`, `BLOOD_OFFLINE=1`, read-only mounts) are verified. Legacy unanchored audit state is not automatically adopted.
 
 Set `BLOOD_MCP_UNIX` to a private socket path to expose the same authenticated HTTP protocol to the Iroh adapter. On that socket the backend checks OS peer credentials and the `X-Blood-Iroh-Peer` binding in `peers.json`.
 

@@ -152,6 +152,60 @@ int32_t blood_mcp_rs256_sign(
     return (int32_t)sig_len;
 }
 
+int32_t blood_mcp_ed25519_verify(
+    const uint8_t *pubkey, size_t pubkey_n,
+    const uint8_t *msg, size_t msg_n,
+    const uint8_t *sig, size_t sig_n
+) {
+    if (!pubkey || pubkey_n != 32 || !msg || msg_n == 0 || !sig || sig_n != 64) return 0;
+    EVP_PKEY *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, pubkey, pubkey_n);
+    if (!key) return 0;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    int ok = 0;
+    if (ctx && EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, key) == 1) {
+        ok = EVP_DigestVerify(ctx, sig, sig_n, msg, msg_n) == 1;
+    }
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    return ok ? 1 : 0;
+}
+
+int32_t blood_mcp_ed25519_keygen(uint8_t *seed_out, size_t seed_n, uint8_t *pub_out, size_t pub_n) {
+    if (!seed_out || seed_n != 32 || !pub_out || pub_n != 32) return -1;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
+    EVP_PKEY *pkey = NULL;
+    if (!ctx || EVP_PKEY_keygen_init(ctx) != 1 || EVP_PKEY_keygen(ctx, &pkey) != 1) {
+        EVP_PKEY_CTX_free(ctx);
+        return -1;
+    }
+    EVP_PKEY_CTX_free(ctx);
+    size_t s_len = 32;
+    size_t p_len = 32;
+    int ok = EVP_PKEY_get_raw_private_key(pkey, seed_out, &s_len) == 1
+        && EVP_PKEY_get_raw_public_key(pkey, pub_out, &p_len) == 1
+        && s_len == 32 && p_len == 32;
+    EVP_PKEY_free(pkey);
+    return ok ? 0 : -1;
+}
+
+int32_t blood_mcp_ed25519_sign(
+    const uint8_t *seed, size_t seed_n,
+    const uint8_t *msg, size_t msg_n,
+    uint8_t *out, size_t out_n
+) {
+    if (!seed || seed_n != 32 || !msg || msg_n == 0 || !out || out_n < 64) return -1;
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, seed_n);
+    if (!key) return -1;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    size_t sig_len = out_n;
+    int ok = ctx && EVP_DigestSignInit(ctx, NULL, NULL, NULL, key) == 1
+        && EVP_DigestSign(ctx, out, &sig_len, msg, msg_n) == 1
+        && sig_len == 64;
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    return ok ? 64 : -1;
+}
+
 int32_t blood_mcp_geteuid(void) {
     return (int32_t)geteuid();
 }
@@ -293,27 +347,31 @@ static int bind_json_params(sqlite3_stmt *stmt, const char *json, size_t json_n)
         }
         if (json[i] == '"') {
             i++;
-            char tmp[8192];
+            size_t cap = json_n + 1;
+            char *tmp = (char *)malloc(cap);
+            if (!tmp) return -1;
             size_t t = 0;
             while (i < json_n && json[i] != '"') {
                 if (json[i] == '\\') {
                     i++;
-                    if (i >= json_n) return -1;
+                    if (i >= json_n) { free(tmp); return -1; }
                     char c = json[i];
                     if (c == '"' || c == '\\' || c == '/') tmp[t++] = c;
                     else if (c == 'n') tmp[t++] = '\n';
                     else if (c == 't') tmp[t++] = '\t';
                     else if (c == 'r') tmp[t++] = '\r';
-                    else return -1;
+                    else { free(tmp); return -1; }
                 } else {
                     tmp[t++] = json[i];
                 }
-                if (t >= sizeof tmp) return -1;
+                if (t >= cap) { free(tmp); return -1; }
                 i++;
             }
-            if (i >= json_n || json[i] != '"') return -1;
+            if (i >= json_n || json[i] != '"') { free(tmp); return -1; }
             i++;
-            if (sqlite3_bind_text(stmt, idx++, tmp, (int)t, SQLITE_TRANSIENT) != SQLITE_OK) return -1;
+            int bind_rc = sqlite3_bind_text(stmt, idx++, tmp, (int)t, SQLITE_TRANSIENT);
+            free(tmp);
+            if (bind_rc != SQLITE_OK) return -1;
             expect_value = 0;
             continue;
         }

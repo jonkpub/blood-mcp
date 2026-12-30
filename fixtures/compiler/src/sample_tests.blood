@@ -1,5 +1,5 @@
 namespace sample
 
 test "synthetic fixture adds" {
-    assert 1 + 1 == 2
+    assert 1u64 + 1u64 == 2u64
 }

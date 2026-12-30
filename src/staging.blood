@@ -1,0 +1,474 @@
+namespace blood_mcp
+
+@derive(std.Json, Eq, Show)
+pub struct StagingAuthReport {
+    pub state_dir: str
+    pub valid_subject: str
+    pub valid_label: str
+    pub allowed_path: str
+    pub denied_path: str
+    pub checks_passed: u64
+}
+
+priv struct StagingJwtParams {
+    priv_pem: str
+    kid: str
+    issuer: str
+    audience: str
+    subject: str
+    client_id: str
+    scope: str
+    now_s: i64
+    ttl_s: i64
+    jti: str
+}
+
+priv struct StagingOauthParams {
+    issuer: str
+    audience: str
+    client_label: str
+    subject: str
+    client_id: str
+    kid: str
+    pem_rel: str
+    read_prefix: str
+    disabled: bool
+}
+
+/// Issues a short-lived RS256 OAuth access token JWT (RFC 9068 `typ: "at+jwt"`)
+/// signed via OpenSSL 3 (`Native.rs256_sign`), enforcing the 15-minute (900s) TTL cap.
+pub fn staging_issue_rs256_jwt(
+    priv_pem: str,
+    kid: str,
+    issuer: str,
+    audience: str,
+    subject: str,
+    client_id: str,
+    scope: str,
+    now_s: i64,
+    ttl_s: i64,
+) -> str needs { Native } fails { Rejected } {
+    require(ttl_s > 0 && ttl_s <= 900, "invalid token ttl")?
+    require(now_s >= 0, "invalid issued_at")?
+    require(priv_pem.len() > 0, "missing private key")?
+    require(kid.len() > 0, "missing kid")?
+    require(issuer.len() > 0, "missing issuer")?
+    require(audience.len() > 0, "missing audience")?
+    require(subject.len() > 0, "missing subject")?
+    require(client_id.len() > 0, "missing client_id")?
+    require(scope.len() > 0, "missing scope")?
+
+    let rnd = std.bytes.Bytes.zeroed(16)
+    let rnd_sl = rnd.slice_mut(0, 16)
+    require(Native.rand_bytes(mut rnd_sl) == 0, "rng failed")?
+    let jti = hex_of(rnd_sl)
+
+    sign_rs256_jwt_raw(StagingJwtParams {
+        priv_pem: priv_pem.clone(),
+        kid: kid.clone(),
+        issuer: issuer.clone(),
+        audience: audience.clone(),
+        subject: subject.clone(),
+        client_id: client_id.clone(),
+        scope: scope.clone(),
+        now_s,
+        ttl_s,
+        jti,
+    })?
+}
+
+priv fn sign_rs256_jwt_raw(p: StagingJwtParams) -> str needs { Native } fails { Rejected } {
+    let hdr_json = "{\"alg\":\"RS256\",\"typ\":\"at+jwt\",\"kid\":"
+    hdr_json.push(std.json.encode(p.kid))
+    hdr_json.push("}")
+
+    let exp_s = p.now_s + p.ttl_s
+    let claims_json = "{\"iss\":"
+    claims_json.push(std.json.encode(p.issuer))
+    claims_json.push(",\"aud\":")
+    claims_json.push(std.json.encode(p.audience))
+    claims_json.push(",\"sub\":")
+    claims_json.push(std.json.encode(p.subject))
+    claims_json.push(",\"client_id\":")
+    claims_json.push(std.json.encode(p.client_id))
+    claims_json.push(",\"scope\":")
+    claims_json.push(std.json.encode(p.scope))
+    claims_json.push(",\"iat\":")
+    std.text.push_i64(mut claims_json, p.now_s)
+    claims_json.push(",\"exp\":")
+    std.text.push_i64(mut claims_json, exp_s)
+    claims_json.push(",\"nbf\":")
+    std.text.push_i64(mut claims_json, p.now_s)
+    claims_json.push(",\"jti\":")
+    claims_json.push(std.json.encode(p.jti))
+    claims_json.push("}")
+
+    let hdr_b64 = std.enc.base64_str(std.bytes.of_str(hdr_json), .UrlNoPad)
+    let pay_b64 = std.enc.base64_str(std.bytes.of_str(claims_json), .UrlNoPad)
+    let signing_input = hdr_b64
+    signing_input.push(".")
+    signing_input.push(pay_b64)
+
+    let sig_buf = std.bytes.Bytes.zeroed(1024)
+    let sig_sl = sig_buf.slice_mut(0, 1024)
+    let sig_n = Native.rs256_sign(std.bytes.of_str(p.priv_pem), std.bytes.of_str(signing_input), mut sig_sl)
+    require(sig_n > 0 && sig_n <= 1024, "rs256 sign failed")?
+    let sig_b64 = std.enc.base64_str(sig_sl[0..sig_n.to_u64()], .UrlNoPad)
+
+    let token = signing_input
+    token.push(".")
+    token.push(sig_b64)
+    token
+}
+
+/// Walks allowed source roots (`research`, `experiments`, `components`, `baseline`) under
+/// `source_dir`, refuses symlinks, traversal, hidden/private/sealed names, and key material,
+/// hashes every file with OpenSSL 3 SHA-256, and emits a schema-2 `"reviewed": true` manifest
+/// JSON compatible with `register_project`.
+pub fn staging_create_reviewed_manifest(
+    source_dir: str,
+    project_id: str,
+    audience: str,
+    client_label: str,
+    peer_id: str,
+) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    require(source_dir.len() > 0 && !source_dir.contains("..") && !source_dir.contains("\0"), "unreviewed path")?
+    require(peer_id.len() > 0 && !peer_id.contains("..") && !peer_id.contains("\0"), "invalid peer id")?
+
+    let src_st = std.sys.Fs.lstat(source_dir) catch { _ => fail reject("registration source must be a real directory") }
+    require(!(src_st.kind is .Symlink), "symlink refused")?
+    require(src_st.kind is .Dir, "registration source must be a real directory")?
+
+    let top_entries = std.sys.Fs.list(source_dir) catch { _ => fail reject("registration source unreadable") }
+    let top_names = sorted_entry_names(top_entries)?
+    let files = Vec.new<ManifestFile>()
+    let total_bytes: u64 = 0
+    let seen_lower = Map.new<str, bool>()
+
+    for name in top_names {
+        let full = join_path(source_dir, name)
+        let st = std.sys.Fs.lstat(full) catch { _ => fail reject("unreviewed path") }
+        require(!(st.kind is .Symlink), "symlink refused")?
+        validate_entry_name(name)?
+        if st.kind is .Dir {
+            require(is_allowed_staging_root(name), "unallowed root directory")?
+            walk_reviewed_root(full, name, 1, mut files, mut total_bytes, mut seen_lower)?
+        } else {
+            fail reject("file outside allowed roots")
+        }
+    }
+
+    require(files.len() >= 1, "no reviewed files found")?
+
+    let manifest = ProjectManifest {
+        schema: SCHEMA_VERSION,
+        project_id: project_id.clone(),
+        audience: audience.clone(),
+        roots: ["research", "experiments", "components", "baseline"],
+        extra_files: [],
+        clients: [ClientMap { label: client_label.clone(), review_ref: client_ref(client_label) }],
+        limits: ProjectLimits {},
+        files,
+        source: source_dir.clone(),
+        reviewed: true,
+    }
+    let encoded = std.json.encode(manifest)
+    let _ = project_from_manifest(manifest, "0", "registered")?
+    require(encoded.len() <= 65_536, "manifest too large")?
+    encoded
+}
+
+priv fn is_allowed_staging_root(name: str) -> bool {
+    name == "research" || name == "experiments" || name == "components" || name == "baseline"
+}
+
+priv fn sorted_entry_names(entries: Vec<std.sys.DirEntry>) -> Vec<str> fails { Rejected } {
+    let names = Vec.with_capacity<str>(entries.len())
+    for e in entries {
+        require(!(e.kind is .Symlink), "symlink refused")?
+        names.push(e.name.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn validate_entry_name(name: str) fails { Rejected } {
+    require(name.len() > 0 && name.len() <= 80, "unreviewed path")?
+    require(!name.starts_with("."), "hidden path refused")?
+    require(!name.contains("..") && !name.contains("\0"), "unreviewed path")?
+    require(component_ok_public(name), "unreviewed path")?
+    let lower = ascii_lower_pub(name)
+    require(!lower.contains("sealed"), "sealed material refused")?
+    require(
+        !lower.contains("private") && !lower.contains("credential") && !lower.contains("secret"),
+        "private material refused",
+    )?
+    require(!lower.ends_with(".key") && !lower.ends_with(".pem"), "key material refused")?
+    require(!staging_forbidden_name(lower), "private material refused")?
+}
+
+priv fn staging_forbidden_name(lower: str) -> bool {
+    lower == "node_modules"
+        || lower == "data"
+        || lower == "weights"
+        || lower == "models"
+        || lower == "compiler"
+        || lower == "private"
+        || lower == "credentials"
+        || lower == "secrets"
+        || lower == "labels.json"
+        || lower == "private.json"
+        || lower == ".env"
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+}
+
+priv fn looks_private_key_body(text: str) -> bool {
+    let lower = std.text.lower(text)
+    lower.contains("begin private key")
+        || lower.contains("begin rsa private key")
+        || lower.contains("begin ec private key")
+        || lower.contains("begin openssh private key")
+}
+
+priv fn walk_reviewed_root(
+    dir: str,
+    rel_dir: str,
+    depth: u64,
+    mut files: Vec<ManifestFile>,
+    mut total_bytes: u64,
+    mut seen_lower: Map<str, bool>,
+) needs { std.sys.Fs, Native } fails { Rejected } {
+    require(depth <= 8, "directory too deep")?
+    let entries = std.sys.Fs.list(dir) catch { _ => fail reject("unreadable source directory") }
+    let names = sorted_entry_names(entries)?
+    for name in names {
+        let full = join_path(dir, name)
+        let st = std.sys.Fs.lstat(full) catch { _ => fail reject("unreviewed path") }
+        require(!(st.kind is .Symlink), "symlink refused")?
+        validate_entry_name(name)?
+        let rel = rel_dir.clone()
+        rel.push("/")
+        rel.push(name)
+        if st.kind is .Dir {
+            walk_reviewed_root(full, rel, depth + 1, mut files, mut total_bytes, mut seen_lower)?
+        } else if st.kind is .File {
+            require(
+                allowed_suffix_public(name) || name == "AGENTS.md" || name == "package.blood",
+                "unsupported file type",
+            )?
+            require(files.len() < MAX_FILES, "size limit")?
+            require(st.len <= MAX_FILE_BYTES, "size limit")?
+            let data = std.sys.Fs.read_regular_bounded_nofollow(full, MAX_FILE_BYTES) catch {
+                _ => fail reject("unreadable source file")
+            }
+            let text = data.to_str() catch { _ => fail reject("invalid utf-8") }
+            require(!text.contains("\0"), "invalid request")?
+            require(!looks_private_key_body(text), "key material refused")?
+            let lower_rel = ascii_lower_pub(rel)
+            require(!seen_lower.contains(lower_rel), "path collision")?
+            seen_lower.insert(lower_rel, true)
+            require(total_bytes + text.len() <= MAX_SNAPSHOT_BYTES, "size limit")?
+            total_bytes += text.len()
+            let digest = sha256_hex(data.view_of())?
+            files.push(ManifestFile { path: rel, sha256: digest })
+        } else {
+            fail reject("unsupported file kind")
+        }
+    }
+}
+
+/// Enrolls a disposable staging state directory with `oauth.json`, RS256 public key,
+/// `revoked.txt`, and `read_prefixes` confinement, then verifies read-only bearer auth
+/// and fail-closed rejections using `auth_load` and `verify_bearer`.
+pub fn staging_verify_read_only_auth(
+    state_dir: str,
+    issuer: str,
+    audience: str,
+    client_label: str,
+    subject: str,
+    client_id: str,
+    kid: str,
+    read_prefix: str,
+    allowed_path: str,
+    denied_path: str,
+) -> StagingAuthReport needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    require(state_dir.len() > 0 && !state_dir.contains(".."), "invalid state directory")?
+    require(read_prefix.len() > 0, "missing read_prefix")?
+    require(issuer.len() > 0 && audience.starts_with("https://") && audience.ends_with("/mcp"), "invalid oauth parameters")?
+    require(client_label.len() >= 2 && subject.len() > 0 && client_id.len() > 0 && kid.len() > 0, "invalid client parameters")?
+
+    let made = Native.mkdir_0700(std.bytes.of_str(state_dir))
+    require(made == 0 || made == 1, "cannot create state")?
+    require(Native.chmod(std.bytes.of_str(state_dir), 0o700) == 0, "cannot chmod state")?
+    require(Native.private_dir(std.bytes.of_str(state_dir)) == 0, "state directory must be private")?
+
+    let priv_path = join_path(state_dir, "staging-issuer.key")
+    let pub_path = join_path(state_dir, "public.pem")
+    require(Native.rsa_keygen(std.bytes.of_str(priv_path), std.bytes.of_str(pub_path)) == 0, "rsa keygen failed")?
+    let priv_pem = bytes_to_str(read_private(priv_path, 8192)?)?
+
+    let rot_priv_path = join_path(state_dir, "staging-rotated.key")
+    let rot_pub_path = join_path(state_dir, "rotated.pem")
+    require(Native.rsa_keygen(std.bytes.of_str(rot_priv_path), std.bytes.of_str(rot_pub_path)) == 0, "rsa keygen failed")?
+
+    let oauth_json = encode_staging_oauth(StagingOauthParams {
+        issuer: issuer.clone(),
+        audience: audience.clone(),
+        client_label: client_label.clone(),
+        subject: subject.clone(),
+        client_id: client_id.clone(),
+        kid: kid.clone(),
+        pem_rel: "public.pem",
+        read_prefix: read_prefix.clone(),
+        disabled: false,
+    })
+    let oauth_path = join_path(state_dir, "oauth.json")
+    let revoked_path = join_path(state_dir, "revoked.txt")
+    let disabled_path = join_path(state_dir, "disabled.txt")
+    write_private_text(oauth_path, oauth_json)?
+    write_private_text(revoked_path, "")?
+    write_private_text(disabled_path, "")?
+
+    let auth = auth_load(state_dir)?
+    let now_s = wall_seconds()
+    let checks: u64 = 0
+
+    // 1. Valid read-only JWT passes and respects read_prefixes confinement.
+    let valid_tok = staging_issue_rs256_jwt(priv_pem, kid, issuer, audience, subject, client_id, "blood.read", now_s, 300)?
+    let principal = verify_bearer(mut auth, state_dir, valid_tok)?
+    require(principal.identity.subject == subject, "subject mismatch")?
+    require(principal.identity.client_id == client_id, "client_id mismatch")?
+    require(principal.identity.label == client_label, "label mismatch")?
+    require(has_scope(principal.scopes, "blood.read"), "missing read scope")?
+    require(!has_scope(principal.scopes, "blood.write"), "unexpected write scope")?
+    require(!has_scope(principal.scopes, "blood.guidance"), "unexpected guidance scope")?
+    require(tool_allowed(principal, "workspace_list"), "read tool denied")?
+    require(tool_allowed(principal, "workspace_read"), "read tool denied")?
+    require(!tool_allowed(principal, "workspace_apply"), "mutation tool allowed for read-only token")?
+    require(!tool_allowed(principal, "agent_guidance_submit"), "guidance tool allowed for read-only token")?
+    require(path_allowed(principal, allowed_path, false), "allowed read_prefix rejected")?
+    require(!path_allowed(principal, denied_path, false), "out-of-prefix read_prefix allowed")?
+    checks += 1
+
+    // 2. Expired JWT fails closed.
+    let expired_tok = staging_issue_rs256_jwt(priv_pem, kid, issuer, audience, subject, client_id, "blood.read", now_s - 600, 300)?
+    require_verify_rejected(mut auth, state_dir, expired_tok, "expired jwt accepted")?
+    checks += 1
+
+    // 3. Wrong-audience JWT fails closed.
+    let wrong_aud_tok = staging_issue_rs256_jwt(priv_pem, kid, issuer, "https://wrong.example.invalid/mcp", subject, client_id, "blood.read", now_s, 300)?
+    require_verify_rejected(mut auth, state_dir, wrong_aud_tok, "wrong-audience jwt accepted")?
+    checks += 1
+
+    // 4. >15m-TTL (>900s) JWT fails closed both at issuance and verification.
+    let over_ttl_issued = try { staging_issue_rs256_jwt(priv_pem, kid, issuer, audience, subject, client_id, "blood.read", now_s, 901)? }
+    require(over_ttl_issued is .Err(_), "ttl over 900s issued")?
+    let forged_over_ttl = sign_rs256_jwt_raw(StagingJwtParams {
+        priv_pem: priv_pem.clone(),
+        kid: kid.clone(),
+        issuer: issuer.clone(),
+        audience: audience.clone(),
+        subject: subject.clone(),
+        client_id: client_id.clone(),
+        scope: "blood.read",
+        now_s,
+        ttl_s: 901,
+        jti: "00112233445566778899aabbccddeeff",
+    })?
+    require_verify_rejected(mut auth, state_dir, forged_over_ttl, "ttl over 900s verified")?
+    checks += 1
+
+    // 5. Over-scoped / mutation JWTs fail closed.
+    let over_write_tok = staging_issue_rs256_jwt(priv_pem, kid, issuer, audience, subject, client_id, "blood.read blood.write", now_s, 300)?
+    require_verify_rejected(mut auth, state_dir, over_write_tok, "over-scoped write jwt accepted")?
+    let write_only_tok = staging_issue_rs256_jwt(priv_pem, kid, issuer, audience, subject, client_id, "blood.write", now_s, 300)?
+    require_verify_rejected(mut auth, state_dir, write_only_tok, "write-only jwt accepted")?
+    let over_guide_tok = staging_issue_rs256_jwt(priv_pem, kid, issuer, audience, subject, client_id, "blood.read blood.guidance", now_s, 300)?
+    require_verify_rejected(mut auth, state_dir, over_guide_tok, "over-scoped guidance jwt accepted")?
+    checks += 1
+
+    // 6. Revoked kid (rotated out of oauth.json) fails closed.
+    let unknown_kid_tok = staging_issue_rs256_jwt(priv_pem, "revoked-kid", issuer, audience, subject, client_id, "blood.read", now_s, 300)?
+    require_verify_rejected(mut auth, state_dir, unknown_kid_tok, "revoked kid accepted")?
+    let rotated_oauth = encode_staging_oauth(StagingOauthParams {
+        issuer: issuer.clone(),
+        audience: audience.clone(),
+        client_label: client_label.clone(),
+        subject: subject.clone(),
+        client_id: client_id.clone(),
+        kid: "k-rotated",
+        pem_rel: "rotated.pem",
+        read_prefix: read_prefix.clone(),
+        disabled: false,
+    })
+    write_private_text(oauth_path, rotated_oauth)?
+    let rotated_auth = auth_load(state_dir)?
+    require_verify_rejected(mut rotated_auth, state_dir, valid_tok, "rotated-out kid accepted")?
+    checks += 1
+
+    // 7. Revoked token jti (revoked.txt) and disabled subject (oauth.json) fail closed.
+    write_private_text(oauth_path, oauth_json)?
+    let active_auth = auth_load(state_dir)?
+    let active_principal = verify_bearer(mut active_auth, state_dir, valid_tok)?
+    let rev_entry = active_principal.jti_hash.clone()
+    rev_entry.push("\n")
+    write_private_text(revoked_path, rev_entry)?
+    require_verify_rejected(mut active_auth, state_dir, valid_tok, "revoked jti accepted")?
+    write_private_text(revoked_path, "")?
+
+    let disabled_oauth = encode_staging_oauth(StagingOauthParams {
+        issuer: issuer.clone(),
+        audience: audience.clone(),
+        client_label: client_label.clone(),
+        subject: subject.clone(),
+        client_id: client_id.clone(),
+        kid: kid.clone(),
+        pem_rel: "public.pem",
+        read_prefix: read_prefix.clone(),
+        disabled: true,
+    })
+    write_private_text(oauth_path, disabled_oauth)?
+    let disabled_auth = auth_load(state_dir)?
+    require_verify_rejected(mut disabled_auth, state_dir, valid_tok, "disabled subject accepted")?
+    checks += 1
+
+    // Restore active clean staging oauth state before returning.
+    write_private_text(oauth_path, oauth_json)?
+    write_private_text(revoked_path, "")?
+
+    StagingAuthReport {
+        state_dir: state_dir.clone(),
+        valid_subject: subject.clone(),
+        valid_label: client_label.clone(),
+        allowed_path: allowed_path.clone(),
+        denied_path: denied_path.clone(),
+        checks_passed: checks,
+    }
+}
+
+priv fn require_verify_rejected(mut auth: AuthState, state_dir: str, token: str, msg: str) needs { std.sys.Fs, std.sys.Clock, Native } fails { Rejected } {
+    let res = try { verify_bearer(mut auth, state_dir, token)? }
+    require(res is .Err(_), msg)?
+}
+
+priv fn encode_staging_oauth(p: StagingOauthParams) -> str {
+    let cfg = OauthFile {
+        issuer: p.issuer.clone(),
+        resource: p.audience.clone(),
+        clients: [
+            OauthClient {
+                label: p.client_label.clone(),
+                subject: p.subject.clone(),
+                client_id: p.client_id.clone(),
+                role: "viewer",
+                disabled: p.disabled,
+                scopes: ["blood.read"],
+                read_prefixes: [p.read_prefix.clone()],
+                write_prefixes: [],
+            },
+        ],
+        keys: [OauthKey { kid: p.kid.clone(), pem: p.pem_rel.clone() }],
+    }
+    std.json.encode(cfg)
+}

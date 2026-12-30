@@ -1,0 +1,242 @@
+namespace blood_mcp
+
+pub const OCI_PREFLIGHT_TIMEOUT_NS: u64 = 5_000_000_000
+pub const OCI_STDERR_CAP: u64 = 4_096
+
+pub fn oci_image_ok(image: str) -> bool {
+    if image.len() == 0 || image.len() > 256 { return false }
+    if image.starts_with("-") { return false }
+    if image.contains("..") { return false }
+    for c in image.chars() {
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '_'
+            || c == ':'
+            || c == '/'
+            || c == '@'
+            || c == '+'
+            || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn oci_mount_path_ok(p: str) -> bool {
+    if !p.starts_with("/") { return false }
+    if p.len() > 4_096 { return false }
+    if p.contains("..") || p.contains(":") || p.contains(",") { return false }
+    no_ctrl_ws(p)
+}
+
+pub fn oci_arg_ok(a: str) -> bool {
+    a == "test"
+        || a == "build"
+        || a == "check"
+        || a == "--json"
+        || a == "--all-reaching"
+        || a == "-k"
+        || a == "--target"
+        || a == "-o"
+        || a == "--list"
+        || a == "--opt"
+        || a == "--dev"
+        || a == "--release"
+}
+
+priv fn no_ctrl_ws(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 0x20 || u == 0x7f || (u >= 0x80 && u <= 0x9f) { return false }
+        if std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn no_ctrl_chars(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 0x20 || u == 0x7f || (u >= 0x80 && u <= 0x9f) { return false }
+    }
+    true
+}
+
+priv fn target_triple_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    if s.starts_with("-") || s.contains("..") { return false }
+    for c in s.chars() {
+        let ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '.'
+            || c == '_'
+            || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn opt_level_ok(s: str) -> bool {
+    s == "0" || s == "1" || s == "2" || s == "3" || s == "s" || s == "z"
+}
+
+priv fn oci_arg_value_ok(flag: str, val: str) -> bool {
+    if val.len() == 0 || val.len() > 256 { return false }
+    if val.starts_with("-") || val.contains("..") { return false }
+    if flag == "-k" {
+        return val.len() <= 64 && no_ctrl_chars(val)
+    }
+    if flag == "--target" {
+        return target_triple_ok(val)
+    }
+    if flag == "-o" {
+        return !val.contains(":") && !val.contains(",") && no_ctrl_ws(val)
+    }
+    if flag == "--opt" {
+        return opt_level_ok(val)
+    }
+    false
+}
+
+priv fn validate_oci_args(args: Vec<str>) fails { Rejected } {
+    let expect_val = ""
+    for a in args {
+        if expect_val.len() > 0 {
+            require(oci_arg_value_ok(expect_val, a), "invalid request")?
+            expect_val = ""
+        } else {
+            require(oci_arg_ok(a), "invalid request")?
+            if a == "-k" || a == "--target" || a == "-o" || a == "--opt" {
+                expect_val = a.clone()
+            }
+        }
+    }
+    require(expect_val.len() == 0, "invalid request")?
+}
+
+priv fn bind_readonly_mount(src: str, dst: str) -> str {
+    let m = "--mount=type=bind,src="
+    m.push(src)
+    m.push(",dst=")
+    m.push(dst)
+    m.push(",readonly")
+    m
+}
+
+pub fn oci_docker_args(work_dir: str, blood_dir: str, image: str, args: Vec<str>) -> Vec<str> fails { Rejected } {
+    require(oci_mount_path_ok(work_dir), "invalid request")?
+    require(oci_mount_path_ok(blood_dir), "invalid request")?
+    require(oci_image_ok(image), "invalid request")?
+    validate_oci_args(args)?
+
+    let out = Vec.new<str>()
+    out.push("run")
+    out.push("--rm")
+    out.push("--init")
+    out.push("--network=none")
+    out.push("--read-only")
+    out.push("--cap-drop=ALL")
+    out.push("--security-opt=no-new-privileges:true")
+    out.push("--pids-limit=64")
+    out.push("--memory=512m")
+    out.push("--cpus=1")
+    out.push("--user=65534:65534")
+    out.push("--tmpfs=/tmp:rw,nosuid,nodev,size=256m")
+    out.push("--env=PATH=/blood:/usr/bin:/bin")
+    out.push("--env=HOME=/tmp")
+    out.push("--env=TMPDIR=/tmp")
+    out.push("--env=BLOOD_DB=/tmp/blood-db")
+    out.push("--env=BLOOD_OFFLINE=1")
+    out.push("--workdir=/work")
+    out.push(bind_readonly_mount(work_dir, "/work"))
+    out.push(bind_readonly_mount(blood_dir, "/blood"))
+    out.push(image.clone())
+    out.push("/blood/blood")
+    for a in args {
+        out.push(a.clone())
+    }
+    out
+}
+
+pub fn oci_sandbox_preflight(image: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !oci_image_ok(image) { return false }
+    if !(std.sys.Fs.exists("/usr/bin/docker") catch { std.sys.IoError { .. } => false }) { return false }
+
+    let cmd = std.sys.command("/usr/bin/docker")
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, "--rm")
+    std.sys.arg(mut cmd, "--init")
+    std.sys.arg(mut cmd, "--network=none")
+    std.sys.arg(mut cmd, "--read-only")
+    std.sys.arg(mut cmd, "--cap-drop=ALL")
+    std.sys.arg(mut cmd, "--security-opt=no-new-privileges:true")
+    std.sys.arg(mut cmd, "--pids-limit=64")
+    std.sys.arg(mut cmd, "--memory=512m")
+    std.sys.arg(mut cmd, "--cpus=1")
+    std.sys.arg(mut cmd, "--user=65534:65534")
+    std.sys.arg(mut cmd, "--tmpfs=/tmp:rw,nosuid,nodev,size=256m")
+    std.sys.arg(mut cmd, "--env=PATH=/usr/bin:/bin")
+    std.sys.arg(mut cmd, "--env=HOME=/tmp")
+    std.sys.arg(mut cmd, "--env=TMPDIR=/tmp")
+    std.sys.arg(mut cmd, "--workdir=/tmp")
+    std.sys.arg(mut cmd, image)
+    std.sys.arg(mut cmd, "/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "if (: > /ro_probe) 2>/dev/null; then exit 41; fi; for d in /sys/class/net/*; do case \"$$d\" in */lo|\"/sys/class/net/*\") ;; *) exit 42 ;; esac; done; exit 0")
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    std.sys.timeout(mut cmd, OCI_PREFLIGHT_TIMEOUT_NS)
+
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    if out.timed_out { return false }
+    match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
+
+pub fn oci_sandbox_enabled(store: Store) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = store
+    let flag = std.sys.Env.var_non_empty("BLOOD_MCP_OCI_SANDBOX") ?? ""
+    if flag != "1" { return false }
+    let image = std.sys.Env.var_non_empty("BLOOD_MCP_OCI_IMAGE") ?? ""
+    if !oci_image_ok(image) { return false }
+    oci_sandbox_preflight(image)
+}
+
+priv fn oci_docker_command(work_dir: str, blood_dir: str, image: str, args: Vec<str>, timeout_ns: u64) -> std.sys.Command fails { Rejected } {
+    let docker_args = oci_docker_args(work_dir, blood_dir, image, args)?
+    let cmd = std.sys.command("/usr/bin/docker")
+    for a in docker_args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd
+}
+
+pub fn oci_run_blood(work_dir: str, blood_dir: str, image: str, args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
+    let cmd = oci_docker_command(work_dir, blood_dir, image, args, timeout_ns)?
+    require(std.sys.Fs.exists("/usr/bin/docker") catch { std.sys.IoError { .. } => false }, "execution sandbox unavailable")?
+
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                return CmdOut { stdout: "", stderr: "", code: 124, timed_out: true, kind: "timeout" }
+            }
+            fail reject_code("tool_failure", "oci sandbox unavailable")
+        }
+        std.sys.Nonzero { output } => output
+    }
+    let stdout = bound_text(out.stdout, COMPILER_OUTPUT_CAP)
+    let stderr = bound_text(out.stderr, OCI_STDERR_CAP)
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        _ => 1
+    }
+    let kind = if out.timed_out { "timeout" } else if code == 2 { "tool_failure" } else { "ok" }
+    CmdOut { stdout, stderr, code, timed_out: out.timed_out, kind }
+}

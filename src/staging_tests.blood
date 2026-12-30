@@ -1,0 +1,336 @@
+namespace blood_mcp
+
+priv fn staging_temp_dir(prefix: str) -> str needs { std.sys.Env, Native } fails { Rejected } {
+    let rnd = std.bytes.Bytes.zeroed(8)
+    let sl = rnd.slice_mut(0, 8)
+    require(Native.rand_bytes(mut sl) == 0, "rng failed")?
+    let name = prefix.clone()
+    name.push("-")
+    name.push(hex_of(sl))
+    let dir = join_path(std.sys.temp_dir(), name)
+    let made = Native.mkdir_0700(std.bytes.of_str(dir))
+    require(made == 0, "temp dir failed")?
+    require(Native.chmod(std.bytes.of_str(dir), 0o700) == 0, "temp dir chmod failed")?
+    dir
+}
+
+priv fn staging_cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+priv fn staging_write_file(path: str, content: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let parent = std.path.parent(path) catch { _ => fail reject("missing parent path") }
+    std.sys.Fs.make_dir_all(parent) catch { _ => fail reject("cannot create parent dir") }
+    write_private_text(path, content)?
+}
+
+priv fn staging_b64url_decode_str(seg: str) -> str fails { Rejected } {
+    let padded = seg.clone()
+    while padded.len() % 4 != 0 {
+        padded.push("=")
+    }
+    let decoded = std.enc.base64_decode_vec_with(std.bytes.of_str(seg), .Url, .Lenient) catch {
+        _ => std.enc.base64_decode_vec(std.bytes.of_str(padded), .Url) catch {
+            _ => fail reject("invalid base64url")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(decoded)
+    bytes_to_str(out)?
+}
+
+test "staging rs256 jwt issuance enforces ttl cap, non-empty claims, and verifies round-trip" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let dir = staging_temp_dir("blood-staging-jwt") catch { e => fail e }
+    defer staging_cleanup_dir(dir)
+
+    let priv_path = join_path(dir, "issuer.key")
+    let pub_path = join_path(dir, "public.pem")
+    assert Native.rsa_keygen(std.bytes.of_str(priv_path), std.bytes.of_str(pub_path)) == 0
+    let priv_pem = bytes_to_str(read_private(priv_path, 8192) catch { e => fail e }) catch { e => fail e }
+    let pub_pem = bytes_to_str(read_private(pub_path, 8192) catch { e => fail e }) catch { e => fail e }
+    let now_s = wall_seconds()
+
+    // >900s and <=0s TTL must be rejected
+    let over_ttl = try {
+        staging_issue_rs256_jwt(priv_pem, "k1", "https://issuer.example.invalid/", "https://staging.example.invalid/mcp", "owner-sub", "staging-ro", "blood.read", now_s, 901)?
+    }
+    assert over_ttl is .Err(_)
+    let zero_ttl = try {
+        staging_issue_rs256_jwt(priv_pem, "k1", "https://issuer.example.invalid/", "https://staging.example.invalid/mcp", "owner-sub", "staging-ro", "blood.read", now_s, 0)?
+    }
+    assert zero_ttl is .Err(_)
+    let neg_ttl = try {
+        staging_issue_rs256_jwt(priv_pem, "k1", "https://issuer.example.invalid/", "https://staging.example.invalid/mcp", "owner-sub", "staging-ro", "blood.read", now_s, -5)?
+    }
+    assert neg_ttl is .Err(_)
+
+    // Empty fields must be rejected
+    let empty_kid = try {
+        staging_issue_rs256_jwt(priv_pem, "", "https://issuer.example.invalid/", "https://staging.example.invalid/mcp", "owner-sub", "staging-ro", "blood.read", now_s, 300)?
+    }
+    assert empty_kid is .Err(_)
+    let empty_scope = try {
+        staging_issue_rs256_jwt(priv_pem, "k1", "https://issuer.example.invalid/", "https://staging.example.invalid/mcp", "owner-sub", "staging-ro", "", now_s, 300)?
+    }
+    assert empty_scope is .Err(_)
+
+    // Valid issuance at exact 900s boundary succeeds and verifies via OpenSSL 3
+    let tok = staging_issue_rs256_jwt(
+        priv_pem,
+        "k1",
+        "https://issuer.example.invalid/",
+        "https://staging.example.invalid/mcp",
+        "owner-sub",
+        "staging-ro",
+        "blood.read",
+        now_s,
+        900,
+    ) catch { e => fail e }
+    let parts = tok.split(".")
+    assert parts.len() == 3
+
+    let hdr_json = staging_b64url_decode_str(parts[0]) catch { e => fail e }
+    let pay_json = staging_b64url_decode_str(parts[1]) catch { e => fail e }
+    assert hdr_json.contains("\"alg\":\"RS256\"")
+    assert hdr_json.contains("\"kid\":\"k1\"")
+    assert pay_json.contains("\"nbf\":")
+    assert pay_json.contains("\"jti\":\"")
+
+    let sig_bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(parts[2]), .Url, .Lenient) catch { _ => fail reject("sig decode") }
+    let msg = parts[0].clone()
+    msg.push(".")
+    msg.push(parts[1])
+    assert Native.rs256_verify(std.bytes.of_str(pub_pem), std.bytes.of_str(msg), sig_bytes) == 1
+
+    // Tampered payload/signature fails OpenSSL verification
+    let tampered = parts[0].clone()
+    tampered.push(".")
+    tampered.push(std.enc.base64_str(std.bytes.of_str(pay_json.replace("blood.read", "blood.write")), .UrlNoPad))
+    assert Native.rs256_verify(std.bytes.of_str(pub_pem), std.bytes.of_str(tampered), sig_bytes) == 0
+  }
+}
+
+test "staging_verify_read_only_auth passes read_prefixes and fails closed on invalid tokens" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let dir = staging_temp_dir("blood-staging-auth") catch { e => fail e }
+    defer staging_cleanup_dir(dir)
+
+    let report = staging_verify_read_only_auth(
+        dir,
+        "https://issuer.example.invalid/",
+        "https://staging.example.invalid/mcp",
+        "ClientA",
+        "staging-owner-ro",
+        "staging-client-ro",
+        "k-staging-1",
+        "research/allowed/",
+        "research/allowed/notes.md",
+        "research/excluded/secret_notes.md",
+    ) catch { e => fail e }
+
+    assert report.valid_subject == "staging-owner-ro"
+    assert report.valid_label == "ClientA"
+    assert report.checks_passed == 7
+
+    // Also verify tampered signature directly against enrolled AuthState
+    let auth = auth_load(dir) catch { e => fail e }
+    let priv_pem = bytes_to_str(read_private(join_path(dir, "staging-issuer.key"), 8192) catch { e => fail e }) catch { e => fail e }
+    let now_s = wall_seconds()
+    let tok = staging_issue_rs256_jwt(
+        priv_pem,
+        "k-staging-1",
+        "https://issuer.example.invalid/",
+        "https://staging.example.invalid/mcp",
+        "staging-owner-ro",
+        "staging-client-ro",
+        "blood.read",
+        now_s,
+        300,
+    ) catch { e => fail e }
+    let parts = tok.split(".")
+    let bad_tok = parts[0].clone()
+    bad_tok.push(".")
+    bad_tok.push(parts[1])
+    bad_tok.push(".AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    let bad_res = try { verify_bearer(mut auth, dir, bad_tok)? }
+    assert bad_res is .Err(_)
+  }
+}
+
+test "staging_create_reviewed_manifest walks allowed roots and rejects symlinks, sealed, key material, and traversal" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Native } {
+    let dir = staging_temp_dir("blood-staging-manifest") catch { e => fail e }
+    defer staging_cleanup_dir(dir)
+
+    let valid_src = join_path(dir, "valid-src")
+    assert Native.mkdir_0700(std.bytes.of_str(valid_src)) == 0
+    staging_write_file(join_path(valid_src, "research/notes.md"), "# Research\nSynthetic fixture.\n") catch { e => fail e }
+    staging_write_file(join_path(valid_src, "experiments/run.txt"), "experiment=1\n") catch { e => fail e }
+    staging_write_file(join_path(valid_src, "components/mod.blood"), "namespace sample\npub fn one() -> u64 { 1 }\n") catch { e => fail e }
+    staging_write_file(join_path(valid_src, "baseline/README.md"), "Baseline spec.\n") catch { e => fail e }
+
+    let manifest_json = staging_create_reviewed_manifest(
+        valid_src,
+        "staging-owner-demo",
+        "https://staging.example.invalid/mcp",
+        "ClientA",
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    ) catch { e => fail e }
+    let decoded = std.json.decode<ProjectManifest>(manifest_json) catch { _ => fail reject("manifest decode") }
+    assert decoded.schema == 2
+    assert decoded.reviewed
+    assert decoded.project_id == "staging-owner-demo"
+    assert decoded.files.len() == 4
+    let expected_hash = sha256_hex(std.bytes.of_str("# Research\nSynthetic fixture.\n")) catch { e => fail e }
+    let found_research = false
+    for f in decoded.files {
+        if f.path == "research/notes.md" {
+            assert f.sha256 == expected_hash
+            found_research = true
+        }
+    }
+    assert found_research
+
+    // Traversal in source_dir rejected
+    let trav = try {
+        staging_create_reviewed_manifest(join_path(dir, "valid-src/../valid-src"), "staging-owner-demo", "https://staging.example.invalid/mcp", "ClientA", "peer-1")?
+    }
+    assert trav is .Err(_)
+
+    // Symlink inside allowed root rejected
+    let sym_src = join_path(dir, "sym-src")
+    assert Native.mkdir_0700(std.bytes.of_str(sym_src)) == 0
+    staging_write_file(join_path(sym_src, "research/ok.txt"), "ok\n") catch { e => fail e }
+    let target_file = join_path(dir, "outside.txt")
+    staging_write_file(target_file, "outside\n") catch { e => fail e }
+    std.sys.Fs.symlink(target_file, join_path(sym_src, "research/link.txt")) catch { _ => fail reject("symlink setup") }
+    let sym_res = try {
+        staging_create_reviewed_manifest(sym_src, "staging-owner-demo", "https://staging.example.invalid/mcp", "ClientA", "peer-1")?
+    }
+    assert sym_res is .Err(_)
+
+    // Sealed directory/file name rejected
+    let sealed_src = join_path(dir, "sealed-src")
+    assert Native.mkdir_0700(std.bytes.of_str(sealed_src)) == 0
+    staging_write_file(join_path(sealed_src, "research/sealed-notes.md"), "nope\n") catch { e => fail e }
+    let sealed_res = try {
+        staging_create_reviewed_manifest(sealed_src, "staging-owner-demo", "https://staging.example.invalid/mcp", "ClientA", "peer-1")?
+    }
+    assert sealed_res is .Err(_)
+
+    // Key material (.key filename and PEM body) rejected
+    let key_src = join_path(dir, "key-src")
+    assert Native.mkdir_0700(std.bytes.of_str(key_src)) == 0
+    staging_write_file(join_path(key_src, "research/issuer.key"), "not-allowed\n") catch { e => fail e }
+    let key_res = try {
+        staging_create_reviewed_manifest(key_src, "staging-owner-demo", "https://staging.example.invalid/mcp", "ClientA", "peer-1")?
+    }
+    assert key_res is .Err(_)
+
+    let pem_body_src = join_path(dir, "pem-body-src")
+    assert Native.mkdir_0700(std.bytes.of_str(pem_body_src)) == 0
+    staging_write_file(join_path(pem_body_src, "research/leak.txt"), "-----BEGIN PRIVATE KEY-----\nABC\n") catch { e => fail e }
+    let pem_body_res = try {
+        staging_create_reviewed_manifest(pem_body_src, "staging-owner-demo", "https://staging.example.invalid/mcp", "ClientA", "peer-1")?
+    }
+    assert pem_body_res is .Err(_)
+  }
+}
+
+test "full owner staging cutover flow: register, health, audit-verify, migrate-dry-run, and read_prefixes jwt" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, Native } {
+    let root = staging_temp_dir("blood-staging-cutover") catch { e => fail e }
+    defer staging_cleanup_dir(root)
+
+    let src_dir = join_path(root, "owner-source")
+    assert Native.mkdir_0700(std.bytes.of_str(src_dir)) == 0
+    staging_write_file(join_path(src_dir, "research/allowed/summary.md"), "# Allowed Summary\nVisible to scoped client.\n") catch { e => fail e }
+    staging_write_file(join_path(src_dir, "research/excluded/internal.md"), "# Excluded\nHidden from scoped client.\n") catch { e => fail e }
+    staging_write_file(join_path(src_dir, "components/helper.blood"), "namespace helper\npub fn id(x: u64) -> u64 { x }\n") catch { e => fail e }
+    staging_write_file(join_path(src_dir, "baseline/spec.md"), "Baseline contract.\n") catch { e => fail e }
+
+    let audience = "https://staging.example.invalid/mcp"
+    let issuer = "https://issuer.example.invalid/"
+    let manifest_json = staging_create_reviewed_manifest(
+        src_dir,
+        "owner-staging-cutover",
+        audience,
+        "ClientA",
+        "2222222222222222222222222222222222222222222222222222222222222222",
+    ) catch { e => fail e }
+    let manifest_path = join_path(root, "reviewed-manifest.json")
+    write_private_text(manifest_path, manifest_json) catch { e => fail e }
+
+    // 1. register
+    let state = join_path(root, "state")
+    let store = register_project(state, manifest_path) catch { e => fail e }
+    assert store.project.id == "owner-staging-cutover"
+    assert store.project.mode == "registered"
+    assert store.project.schema == 2
+    assert is_hex40(store.main)
+    let inbox = inbox_open(state) catch { e => fail e }
+    seed_agents(inbox, store.main) catch { e => fail e }
+
+    // 2. health + audit-verify (initial)
+    let health1 = cutover_health(state, root) catch { e => fail e }
+    assert health1.contains("\"ok\":true")
+    assert health1.contains("\"schema\":2")
+    assert health1.contains("\"project\":\"owner-staging-cutover\"")
+
+    let audit1 = audit_verify(store, join_path(state, "audit.jsonl")) catch { e => fail e }
+    assert audit1.contains("\"ok\":true")
+
+    // Append an audit event and re-verify chain + health
+    let audit = audit_open(state)
+    audit_event(mut audit, store, "{\"kind\":\"owner\",\"label\":\"ClientA\"}", "staging_cutover", "ok") catch { e => fail e }
+    let audit2 = audit_verify(store, join_path(state, "audit.jsonl")) catch { e => fail e }
+    assert audit2.contains("\"ok\":true")
+    assert audit2.contains("\"records\":1")
+
+    let health2 = cutover_health(state, root) catch { e => fail e }
+    assert health2.contains("\"ok\":true")
+    assert health2.contains("\"records\":1")
+
+    // 3. migrate-dry-run on schema-2 registered store
+    let dry_report = migrate_state(state, root, true) catch { e => fail e }
+    assert dry_report.contains("\"status\":\"noop\"")
+    assert dry_report.contains("\"schema\":2")
+    assert dry_report.contains("\"records\":1")
+
+    // 4. Enroll read-only OAuth credentials in registered state and check read_prefixes confinement
+    let auth_report = staging_verify_read_only_auth(
+        state,
+        issuer,
+        audience,
+        "ClientA",
+        "staging-reader",
+        "staging-ro-client",
+        "k-cutover-1",
+        "research/allowed/",
+        "research/allowed/summary.md",
+        "research/excluded/internal.md",
+    ) catch { e => fail e }
+    assert auth_report.checks_passed == 7
+
+    let auth = auth_load(state) catch { e => fail e }
+    let priv_pem = bytes_to_str(read_private(join_path(state, "staging-issuer.key"), 8192) catch { e => fail e }) catch { e => fail e }
+    let tok = staging_issue_rs256_jwt(
+        priv_pem,
+        "k-cutover-1",
+        issuer,
+        audience,
+        "staging-reader",
+        "staging-ro-client",
+        "blood.read",
+        wall_seconds(),
+        300,
+    ) catch { e => fail e }
+    let principal = verify_bearer(mut auth, state, tok) catch { e => fail e }
+    let snap = snapshot(store.repo, store.main) catch { e => fail e }
+    let visible = visible_files(snap, principal, false)
+    assert visible.len() == 1
+    assert visible[0].path == "research/allowed/summary.md"
+    assert !tool_allowed(principal, "workspace_apply")
+  }
+}

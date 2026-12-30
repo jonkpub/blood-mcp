@@ -1,0 +1,8 @@
+Package {
+    name: "blood_mesh_kernel"
+    src: "src"
+    entry: "blood_mesh_kernel.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bm_*"] }
+}

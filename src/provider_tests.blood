@@ -1,0 +1,542 @@
+namespace blood_mcp
+
+priv fn write_permit_fixture(
+    dir: str,
+    name: str,
+    session_id: str,
+    checkpoint_seq: u64,
+    checkpoint_digest: str,
+    expires_at: i64,
+    permit_id: str,
+) -> (str, str) needs { std.sys.Fs, Native } fails { Rejected } {
+    let path = join_path(dir, name)
+    let body = std.json.encode(ProviderPermit {
+        session_id: session_id.clone(),
+        checkpoint_seq,
+        checkpoint_digest: checkpoint_digest.clone(),
+        expires_at,
+        permit_id: permit_id.clone(),
+    })
+    write_private_text(path, body)?
+    let sha = sha256_hex(std.bytes.of_str(body))?
+    (path, sha)
+}
+
+priv fn validate_permit_err(
+    permit_path: str,
+    expected_sha256: str,
+    spec_session: str,
+    spec_checkpoint: u64,
+    spec_cp_digest: str,
+    now_s: i64,
+) -> str needs { std.sys.Fs, Native } {
+    let _ = provider_validate_permit(
+        permit_path,
+        expected_sha256,
+        spec_session,
+        spec_checkpoint,
+        spec_cp_digest,
+        now_s,
+    ) catch {
+        err => return err.message
+    }
+    "OK"
+}
+
+priv fn docker_args_err(image: str, name: str, cmd: Vec<str>) -> str {
+    let _ = provider_docker_restart_args(image, name, cmd) catch {
+        err => return err.message
+    }
+    "OK"
+}
+
+priv fn restart_local_err(spec: ProviderRestartSpec) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } {
+    let _ = provider_restart_local(spec) catch {
+        err => return err.message
+    }
+    "OK"
+}
+
+priv fn expected_receipt_digest(
+    provider_class: str,
+    session_id: str,
+    replacement_session_id: str,
+    runtime_id: str,
+    checkpoint_seq: u64,
+    checkpoint_digest: str,
+    now_s: i64,
+) -> str needs { Native } fails { Rejected } {
+    let m = ""
+    m.push(provider_class)
+    m.push("|")
+    m.push(session_id)
+    m.push("|")
+    m.push(replacement_session_id)
+    m.push("|")
+    m.push(runtime_id)
+    m.push("|")
+    std.text.push_u64(mut m, checkpoint_seq)
+    m.push("|")
+    m.push(checkpoint_digest)
+    m.push("|")
+    std.text.push_i64(mut m, now_s)
+    sha256_hex(std.bytes.of_str(m))?
+}
+
+test "provider lifecycle recovers terminated session via one-shot permit, local restart, signed ack, and readiness read" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+    let (dir, coord, p1_hash, p1_priv, p2_hash, p2_priv) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_100_000
+    let old_sess = "10101010101010101010101010101010"
+    let new_sess = "20202020202020202020202020202020"
+    let rev = test_hex64("rev-provider-term-1") catch { e => fail e }
+
+    // 1. Claim epoch 1 -> verify_readiness -> ack_checkpoint -> terminate
+    let r_claim = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        provider_class: "local_supervisor",
+        nonce: "aa11000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 60,
+        kid: "k-p1",
+    }, p1_priv) catch { e => fail e }, now) catch { e => fail e }
+    assert r_claim.ok && r_claim.epoch == 1 && !r_claim.ready
+
+    let r_ready1 = verify_ready_step(
+        coord,
+        p1_hash,
+        p1_priv,
+        "k-p1",
+        "aa11000000000002",
+        now + 1,
+        1,
+        0,
+        "",
+        rev,
+        "auth-read-term-1",
+    ) catch { e => fail e }
+    assert r_ready1.ok && r_ready1.ready && r_ready1.session_state == MESH_SESSION_LIVE_READY
+
+    let st_cp = mesh_wake(coord.db) catch { e => fail e }
+    let cp_dig = mesh_save_checkpoint(coord.db, st_cp) catch { e => fail e }
+    let r_ack_cp = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "ack_checkpoint",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        nonce: "aa11000000000003",
+        issued_at: now + 2,
+        expires_at: now + 122,
+        expected_epoch: 1,
+        checkpoint_seq: st_cp.seq,
+        checkpoint_digest: cp_dig.clone(),
+        kid: "k-p1",
+    }, p1_priv) catch { e => fail e }, now + 2) catch { e => fail e }
+    assert r_ack_cp.ok && r_ack_cp.ack_checkpoint_seq == st_cp.seq
+
+    let r_term = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "terminate",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        provider_class: "local_supervisor",
+        nonce: "aa11000000000004",
+        issued_at: now + 3,
+        expires_at: now + 123,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv) catch { e => fail e }, now + 3) catch { e => fail e }
+    assert r_term.ok && r_term.session_state == MESH_SESSION_TERMINATED && r_term.requires_provider_restart && !r_term.ready
+
+    // 2. Wake ping rejected (`provider_restart_required`)
+    let wake_ping = signed_raw(MeshEnvelope {
+        kind: "wake",
+        expected_epoch: 1,
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        nonce: "aa11000000000005",
+        issued_at: now + 4,
+        expires_at: now + 124,
+        kid: "k-p1",
+    }, p1_priv) catch { e => fail e }
+    assert dispatch_err(coord, wake_ping, now + 4) == "provider_restart_required"
+
+    // 3. Unauthorized principal (p2 without `mesh.lifecycle`) rejected (`insufficient scope`)
+    let fake_outcome = ProviderRestartOutcome {
+        provider_class: "local_supervisor",
+        session_id: old_sess.clone(),
+        replacement_session_id: new_sess.clone(),
+        runtime_id: "99999",
+        provider_receipt_digest: test_hex64("fake-unauth-rcpt") catch { e => fail e },
+        started_at: now + 5,
+    }
+    let unauth_ack = provider_build_restart_ack(
+        coord,
+        p2_hash,
+        p2_priv,
+        "k-p2",
+        "bb22000000000001",
+        fake_outcome,
+        1,
+        st_cp.seq,
+        cp_dig,
+        60,
+        now + 5,
+    ) catch { e => fail e }
+    assert dispatch_err(coord, unauth_ack, now + 5) == "insufficient scope"
+
+    // 4. Local restart consumes one-shot 0600 permit; reusing permit fails!
+    let (permit_path, permit_sha) = write_permit_fixture(
+        dir,
+        "restart-term.permit",
+        old_sess,
+        st_cp.seq,
+        cp_dig,
+        now + 60,
+        "permit-term-1",
+    ) catch { e => fail e }
+    let spec = ProviderRestartSpec {
+        provider_class: "local_supervisor",
+        permit_path: permit_path.clone(),
+        expected_permit_sha256: permit_sha,
+        session_id: old_sess.clone(),
+        replacement_session_id: new_sess.clone(),
+        checkpoint_seq: st_cp.seq,
+        checkpoint_digest: cp_dig.clone(),
+        command: "/bin/true",
+        now_s: now + 6,
+    }
+    let outcome = provider_restart_local(spec) catch { e => fail e }
+    assert outcome.provider_class == "local_supervisor"
+    assert outcome.session_id == old_sess && outcome.replacement_session_id == new_sess
+    assert outcome.runtime_id.len() > 0 && is_hex64(outcome.provider_receipt_digest)
+    let exp_digest = expected_receipt_digest(
+        "local_supervisor",
+        old_sess,
+        new_sess,
+        outcome.runtime_id,
+        st_cp.seq,
+        cp_dig,
+        now + 6,
+    ) catch { e => fail e }
+    assert outcome.provider_receipt_digest == exp_digest
+    let permit_exists = std.sys.Fs.exists(permit_path) catch { std.sys.IoError { .. } => true }
+    assert !permit_exists
+    assert restart_local_err(spec) == "unavailable"
+
+    // 5. Signed provider_restart_ack transitions terminated -> waking_unverified (`ready == false`!)
+    let ack_raw = provider_build_restart_ack(
+        coord,
+        p1_hash,
+        p1_priv,
+        "k-p1",
+        "aa11000000000006",
+        outcome,
+        1,
+        st_cp.seq,
+        cp_dig,
+        60,
+        now + 7,
+    ) catch { e => fail e }
+    let ack_env = std.json.decode<MeshEnvelope>(ack_raw) catch { _ => fail reject("decode ack failed") }
+    assert ack_env.kind == "provider_restart_ack"
+    assert (ack_env.expires_at - ack_env.issued_at) == 120
+    assert ack_env.session_id == new_sess
+    assert ack_env.provider_receipt_digest == outcome.provider_receipt_digest
+
+    let r_restarted = mesh_dispatch_raw(coord, ack_raw, now + 7) catch { e => fail e }
+    assert r_restarted.ok && r_restarted.epoch == 2 && r_restarted.session_id == new_sess
+    assert r_restarted.session_state == MESH_SESSION_WAKING_UNVERIFIED && !r_restarted.ready
+
+    // 6. verify_ready_step transitions waking_unverified -> live_ready (`ready == true`)
+    let r_live = verify_ready_step(
+        coord,
+        p1_hash,
+        p1_priv,
+        "k-p1",
+        "aa11000000000007",
+        now + 8,
+        2,
+        st_cp.seq,
+        cp_dig,
+        rev,
+        "auth-read-term-2",
+    ) catch { e => fail e }
+    assert r_live.ok && r_live.ready && r_live.session_state == MESH_SESSION_LIVE_READY && r_live.ready_epoch == 2
+    mesh_close(coord)
+  }
+}
+
+test "provider lifecycle recovers unavailable (worker_present=false, launcher_present=false) via restart ack and readiness read" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+    let (dir, coord, p1_hash, p1_priv, _, _) = test_mesh_fixture() catch { e => fail e }
+    let now: i64 = 1_700_200_000
+    let old_sess = "30303030303030303030303030303030"
+    let new_sess = "40404040404040404040404040404040"
+    let rev = test_hex64("rev-provider-unavail-1") catch { e => fail e }
+
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "claim",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        provider_class: "local_supervisor",
+        nonce: "cc11000000000001",
+        issued_at: now,
+        expires_at: now + 120,
+        expected_epoch: 0,
+        lease_ttl_s: 60,
+        kid: "k-p1",
+    }, p1_priv) catch { e => fail e }, now) catch { e => fail e }
+
+    let st_cp = mesh_wake(coord.db) catch { e => fail e }
+    let cp_dig = mesh_save_checkpoint(coord.db, st_cp) catch { e => fail e }
+    let _ = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "ack_checkpoint",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        nonce: "cc11000000000002",
+        issued_at: now + 1,
+        expires_at: now + 121,
+        expected_epoch: 1,
+        checkpoint_seq: st_cp.seq,
+        checkpoint_digest: cp_dig.clone(),
+        kid: "k-p1",
+    }, p1_priv) catch { e => fail e }, now + 1) catch { e => fail e }
+
+    // Mark unavailable when both worker and launcher are absent
+    let r_unavail = mesh_dispatch_raw(coord, signed_raw(MeshEnvelope {
+        kind: "mark_unavailable",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: p1_hash.clone(),
+        session_id: old_sess.clone(),
+        provider_class: "local_supervisor",
+        worker_present: false,
+        launcher_present: false,
+        nonce: "cc11000000000003",
+        issued_at: now + 2,
+        expires_at: now + 122,
+        expected_epoch: 1,
+        kid: "k-p1",
+    }, p1_priv) catch { e => fail e }, now + 2) catch { e => fail e }
+    assert r_unavail.ok && r_unavail.session_state == MESH_SESSION_UNAVAILABLE && !r_unavail.ready && r_unavail.requires_provider_restart
+
+    // Restart via provider_restart_local -> provider_restart_ack -> verify_ready_step -> live_ready
+    let (permit_path, permit_sha) = write_permit_fixture(
+        dir,
+        "restart-unavail.permit",
+        old_sess,
+        st_cp.seq,
+        cp_dig,
+        now + 60,
+        "permit-unavail-1",
+    ) catch { e => fail e }
+    let outcome = provider_restart_local(ProviderRestartSpec {
+        provider_class: "local_supervisor",
+        permit_path,
+        expected_permit_sha256: permit_sha,
+        session_id: old_sess,
+        replacement_session_id: new_sess,
+        checkpoint_seq: st_cp.seq,
+        checkpoint_digest: cp_dig.clone(),
+        command: "/bin/true",
+        now_s: now + 3,
+    }) catch { e => fail e }
+
+    let ack_raw = provider_build_restart_ack(
+        coord,
+        p1_hash,
+        p1_priv,
+        "k-p1",
+        "cc11000000000004",
+        outcome,
+        1,
+        st_cp.seq,
+        cp_dig,
+        60,
+        now + 4,
+    ) catch { e => fail e }
+    let r_restarted = mesh_dispatch_raw(coord, ack_raw, now + 4) catch { e => fail e }
+    assert r_restarted.ok && r_restarted.session_state == MESH_SESSION_WAKING_UNVERIFIED && !r_restarted.ready && r_restarted.epoch == 2
+
+    let r_live = verify_ready_step(
+        coord,
+        p1_hash,
+        p1_priv,
+        "k-p1",
+        "cc11000000000005",
+        now + 5,
+        2,
+        st_cp.seq,
+        cp_dig,
+        rev,
+        "auth-read-unavail-2",
+    ) catch { e => fail e }
+    assert r_live.ok && r_live.ready && r_live.session_state == MESH_SESSION_LIVE_READY && r_live.ready_epoch == 2
+    mesh_close(coord)
+  }
+}
+
+test "provider_docker_restart_args enforces hardening flags and rejects unsafe image, name, or args" {
+    let args = provider_docker_restart_args(
+        "ghcr.io/blood/mcp-worker:v1.2.3",
+        "blood_worker-01",
+        ["/usr/local/bin/worker", "--stdio"],
+    ) catch { e => fail e }
+    let expected: Vec<str> = [
+        "run",
+        "--rm",
+        "--detach",
+        "--name",
+        "blood_worker-01",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--pids-limit=32",
+        "--memory=128m",
+        "--cpus=0.5",
+        "--user=65534:65534",
+        "ghcr.io/blood/mcp-worker:v1.2.3",
+        "/usr/local/bin/worker",
+        "--stdio",
+    ]
+    assert args == expected
+
+    // Bad images rejected
+    assert docker_args_err("-alpine:latest", "worker_1", []) == "invalid container image"
+    assert docker_args_err("alpine latest", "worker_1", []) == "invalid container image"
+    assert docker_args_err("alpine;id", "worker_1", []) == "invalid container image"
+    assert docker_args_err("repo/../alpine", "worker_1", []) == "invalid container image"
+
+    // Bad container names rejected
+    assert docker_args_err("alpine:3.20", "-bad", []) == "invalid container name"
+    assert docker_args_err("alpine:3.20", "bad name", []) == "invalid container name"
+    assert docker_args_err("alpine:3.20", "bad/name", []) == "invalid container name"
+    assert docker_args_err("alpine:3.20", "", []) == "invalid container name"
+
+    // Dangerous command args rejected
+    assert docker_args_err("alpine:3.20", "worker_1", ["--privileged"]) == "dangerous container arg rejected"
+    assert docker_args_err("alpine:3.20", "worker_1", ["--network=host"]) == "dangerous container arg rejected"
+    assert docker_args_err("alpine:3.20", "worker_1", ["--volume=/:/host"]) == "dangerous container arg rejected"
+    assert docker_args_err("alpine:3.20", "worker_1", ["/bin/sh"]) == "dangerous container arg rejected"
+    assert docker_args_err("alpine:3.20", "worker_1", ["-c"]) == "dangerous container arg rejected"
+    assert docker_args_err("alpine:3.20", "worker_1", ["foo;id"]) == "dangerous container arg rejected"
+    assert docker_args_err("alpine:3.20", "worker_1", ["../secret"]) == "dangerous container arg rejected"
+}
+
+test "provider_validate_permit and provider_restart_local reject tampering, expiry, wrong checkpoint/session, non-0600 mode, and shell commands" {
+  provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+    let rnd = std.bytes.Bytes.zeroed(8)
+    let rnd_sl = rnd.slice_mut(0, 8)
+    require(Native.rand_bytes(mut rnd_sl) == 0, "rand failed") catch { e => fail e }
+    let dir_name = "blood-provider-test-"
+    dir_name.push(hex_of(rnd_sl))
+    let dir = join_path(std.sys.temp_dir(), dir_name)
+    require(Native.mkdir_0700(std.bytes.of_str(dir)) == 0, "mkdir failed") catch { e => fail e }
+
+    let now: i64 = 1_700_300_000
+    let sess = "50505050505050505050505050505050"
+    let other_sess = "60606060606060606060606060606060"
+    let cp_dig = test_hex64("cp-permit-test") catch { e => fail e }
+    let wrong_dig = test_hex64("cp-permit-wrong") catch { e => fail e }
+
+    // 1. Permit tampering (sha256 mismatch)
+    let (p_tamper, sha_tamper) = write_permit_fixture(
+        dir,
+        "tamper.permit",
+        sess,
+        4,
+        cp_dig,
+        now + 60,
+        "p-tamper",
+    ) catch { e => fail e }
+    write_private_text(p_tamper, "{\"session_id\":\"50505050505050505050505050505050\",\"checkpoint_seq\":4,\"checkpoint_digest\":\"tampered\",\"expires_at\":1700300060}") catch { e => fail e }
+    assert validate_permit_err(p_tamper, sha_tamper, sess, 4, cp_dig, now) == "permit sha256 mismatch"
+
+    // 2. Permit expiry
+    let (p_exp, sha_exp) = write_permit_fixture(
+        dir,
+        "expired.permit",
+        sess,
+        4,
+        cp_dig,
+        now,
+        "p-exp",
+    ) catch { e => fail e }
+    assert validate_permit_err(p_exp, sha_exp, sess, 4, cp_dig, now) == "permit expired"
+
+    // 3. Wrong checkpoint seq and wrong checkpoint digest
+    let (p_cp, sha_cp) = write_permit_fixture(
+        dir,
+        "cp.permit",
+        sess,
+        4,
+        cp_dig,
+        now + 60,
+        "p-cp",
+    ) catch { e => fail e }
+    assert validate_permit_err(p_cp, sha_cp, sess, 5, cp_dig, now) == "permit checkpoint mismatch"
+    assert validate_permit_err(p_cp, sha_cp, sess, 4, wrong_dig, now) == "permit checkpoint digest mismatch"
+
+    // 4. Wrong session
+    assert validate_permit_err(p_cp, sha_cp, other_sess, 4, cp_dig, now) == "permit session mismatch"
+
+    // 5. Non-0600 permissions (0644) rejected by read_private
+    let _ = Native.chmod(std.bytes.of_str(p_cp), 0o644)
+    assert validate_permit_err(p_cp, sha_cp, sess, 4, cp_dig, now) == "unavailable"
+
+    // 6. Shell and non-allowlisted local commands rejected before consuming valid permit
+    let (p_cmd, sha_cmd) = write_permit_fixture(
+        dir,
+        "cmd.permit",
+        sess,
+        4,
+        cp_dig,
+        now + 60,
+        "p-cmd",
+    ) catch { e => fail e }
+    assert restart_local_err(ProviderRestartSpec {
+        provider_class: "local_supervisor",
+        permit_path: p_cmd.clone(),
+        expected_permit_sha256: sha_cmd.clone(),
+        session_id: sess.clone(),
+        replacement_session_id: other_sess.clone(),
+        checkpoint_seq: 4,
+        checkpoint_digest: cp_dig.clone(),
+        command: "/bin/sh",
+        now_s: now,
+    }) == "shell command refused"
+    assert restart_local_err(ProviderRestartSpec {
+        provider_class: "local_supervisor",
+        permit_path: p_cmd.clone(),
+        expected_permit_sha256: sha_cmd.clone(),
+        session_id: sess.clone(),
+        replacement_session_id: other_sess.clone(),
+        checkpoint_seq: 4,
+        checkpoint_digest: cp_dig.clone(),
+        command: "true",
+        now_s: now,
+    }) == "local command must be absolute path"
+    assert restart_local_err(ProviderRestartSpec {
+        provider_class: "local_supervisor",
+        permit_path: p_cmd.clone(),
+        expected_permit_sha256: sha_cmd,
+        session_id: sess,
+        replacement_session_id: other_sess,
+        checkpoint_seq: 4,
+        checkpoint_digest: cp_dig,
+        command: "/bin/true;id",
+        now_s: now,
+    }) == "invalid local command"
+    let cmd_permit_exists = std.sys.Fs.exists(p_cmd) catch { std.sys.IoError { .. } => false }
+    assert cmd_permit_exists
+  }
+}

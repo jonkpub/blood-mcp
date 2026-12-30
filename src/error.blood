@@ -31,7 +31,7 @@ priv fn code_for(message: str) -> str {
     if message == "idempotency conflict" { return "idempotency_conflict" }
     if message == "unknown revision" { return "unknown_revision" }
     if message == "compiler timed out" || message == "sandboxed job timed out" { return "tool_timeout" }
-    if message == "compiler unavailable" || message == "compiler output unreadable" || message == "blood 0.0.26 is not installed" || message == "blood version mismatch" { return "tool_failure" }
+    if message == "compiler unavailable" || message == "compiler output unreadable" || message == "blood 0.0.28 is not installed" || message == "blood version mismatch" { return "tool_failure" }
     if message == "execution sandbox unavailable" { return "sandbox_unavailable" }
     if message == "refusing to reinitialize an existing store" { return "store_exists" }
     if message == "unknown session" { return "unknown_session" }

@@ -1,0 +1,400 @@
+namespace blood_mcp
+
+// Provider lifecycle adapters for `terminated` and `unavailable` mesh sessions.
+// Validates and consumes one-shot 0600 permits, builds hardened local/container
+// restart invocations, binds a deterministic SHA-256 provider receipt digest,
+// and signs RS256 `provider_restart_ack` envelopes via OpenSSL 3 (`Native`).
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderRestartSpec {
+    pub provider_class: str
+    pub permit_path: str
+    pub expected_permit_sha256: str
+    pub session_id: str
+    pub replacement_session_id: str
+    pub checkpoint_seq: u64 = 0
+    pub checkpoint_digest: str = ""
+    pub command: str = ""
+    pub now_s: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderRestartOutcome {
+    pub provider_class: str
+    pub session_id: str
+    pub replacement_session_id: str
+    pub runtime_id: str
+    pub provider_receipt_digest: str
+    pub started_at: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderPermit {
+    pub session_id: str
+    pub checkpoint_seq: u64 = 0
+    pub checkpoint_digest: str = ""
+    pub expires_at: i64
+    pub permit_id: str = ""
+}
+
+priv fn is_lower_hex_bounded(s: str, min_len: u64, max_len: u64) -> bool {
+    if s.len() < min_len || s.len() > max_len { return false }
+    for c in s.chars() {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_ascii_alnum(c: u32) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+priv fn valid_container_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    let idx: u64 = 0
+    for c in name.chars() {
+        let alnum = is_ascii_alnum(c)
+        if idx == 0 && !alnum { return false }
+        if idx > 0 && !(alnum || c == '-' || c == '_') { return false }
+        idx += 1
+    }
+    true
+}
+
+priv fn valid_docker_image(image: str) -> bool {
+    if image.len() == 0 || image.len() > 256 { return false }
+    if image.starts_with("-") || image.contains("..") || image.contains("//") || has_forbidden_text(image) {
+        return false
+    }
+    let idx: u64 = 0
+    for c in image.chars() {
+        let alnum = is_ascii_alnum(c)
+        if idx == 0 && !alnum { return false }
+        let extra = c == '.' || c == '_' || c == '-' || c == '/' || c == ':' || c == '@'
+        if idx > 0 && !(alnum || extra) { return false }
+        idx += 1
+    }
+    true
+}
+
+priv fn valid_container_cmd_arg(arg: str) -> bool {
+    if arg.len() == 0 || arg.len() > 256 { return false }
+    if has_forbidden_text(arg) || arg.contains("..") { return false }
+    if arg.contains(";") || arg.contains("|") || arg.contains("&") || arg.contains("`") || arg.contains("$(") {
+        return false
+    }
+    if arg.contains("\n") || arg.contains("\r") || arg.contains(" ") || arg.contains("\t") {
+        return false
+    }
+    if arg == "sh" || arg == "/bin/sh" || arg == "/usr/bin/sh"
+        || arg == "bash" || arg == "/bin/bash" || arg == "/usr/bin/bash"
+        || arg == "dash" || arg == "/bin/dash" || arg == "/usr/bin/dash"
+        || arg == "ash" || arg == "/bin/ash" || arg == "/usr/bin/ash"
+        || arg == "zsh" || arg == "/bin/zsh" || arg == "/usr/bin/zsh"
+        || arg == "-c" || arg == "-lc"
+    {
+        return false
+    }
+    if arg == "--privileged" || arg == "--network=host" || arg == "--net=host"
+        || arg == "--pid=host" || arg == "--ipc=host" || arg == "--uts=host"
+        || arg == "--userns=host" || arg == "--cgroupns=host"
+        || arg == "-v" || arg == "--volume" || arg == "--mount"
+        || arg == "--device" || arg == "--cap-add" || arg == "--security-opt"
+        || arg == "--user=0" || arg == "--user=root" || arg == "-u0"
+        || arg.starts_with("--privileged=") || arg.starts_with("--cap-add=")
+        || arg.starts_with("--volume=") || arg.starts_with("--mount=")
+        || arg.starts_with("--device=") || arg.starts_with("--security-opt=")
+        || arg.starts_with("--user=")
+    {
+        return false
+    }
+    true
+}
+
+priv fn validate_local_command(cmd_path: str) needs { std.sys.Fs, Native } fails { Rejected } {
+    require(cmd_path.len() >= 2 && cmd_path.len() <= 512, "invalid local command")?
+    require(cmd_path.starts_with("/"), "local command must be absolute path")?
+    require(!cmd_path.contains("..") && !cmd_path.contains("//") && !has_forbidden_text(cmd_path), "invalid local command")?
+    for c in cmd_path.chars() {
+        let ok = is_ascii_alnum(c) || c == '/' || c == '.' || c == '_' || c == '-'
+        require(ok, "invalid local command")?
+    }
+    require(
+        cmd_path != "/bin/sh" && cmd_path != "/usr/bin/sh"
+            && cmd_path != "/bin/bash" && cmd_path != "/usr/bin/bash"
+            && cmd_path != "/bin/dash" && cmd_path != "/usr/bin/dash"
+            && cmd_path != "/bin/ash" && cmd_path != "/usr/bin/ash"
+            && cmd_path != "/bin/zsh" && cmd_path != "/usr/bin/zsh",
+        "shell command refused",
+    )?
+    let allowlisted_sys = cmd_path == "/bin/true" || cmd_path == "/usr/bin/true"
+    let owner_pinned = Native.private_file(std.bytes.of_str(cmd_path), 67_108_864) == 0
+    require(allowlisted_sys || owner_pinned, "local command not allowlisted")?
+    let exists = std.sys.Fs.exists(cmd_path) catch { std.sys.IoError { .. } => false }
+    require(exists, "local command missing")?
+}
+
+priv fn compute_provider_receipt_digest(
+    spec: ProviderRestartSpec,
+    runtime_id: str,
+) -> str needs { Native } fails { Rejected } {
+    let material = ""
+    material.push(spec.provider_class)
+    material.push("|")
+    material.push(spec.session_id)
+    material.push("|")
+    material.push(spec.replacement_session_id)
+    material.push("|")
+    material.push(runtime_id)
+    material.push("|")
+    std.text.push_u64(mut material, spec.checkpoint_seq)
+    material.push("|")
+    material.push(spec.checkpoint_digest)
+    material.push("|")
+    std.text.push_i64(mut material, spec.now_s)
+    sha256_hex(std.bytes.of_str(material))?
+}
+
+/// Reads and verifies a private `0600` one-shot restart permit against its expected SHA-256,
+/// expiry (`expires_at > now_s`), session ID, and checkpoint, then unlinks the permit file.
+pub fn provider_validate_permit(
+    permit_path: str,
+    expected_sha256: str,
+    spec_session: str,
+    spec_checkpoint: u64,
+    spec_cp_digest: str,
+    now_s: i64,
+) -> str needs { std.sys.Fs, Native } fails { Rejected } {
+    require(permit_path.len() > 0 && !permit_path.contains("..") && !has_forbidden_text(permit_path), "invalid permit path")?
+    require(is_hex64(expected_sha256), "invalid expected permit sha256")?
+    require(is_lower_hex_bounded(spec_session, 16, 64), "invalid session_id")?
+    if spec_checkpoint > 0 || spec_cp_digest.len() > 0 {
+        require(is_hex64(spec_cp_digest), "invalid checkpoint_digest")?
+    }
+    let raw = read_private(permit_path, MAX_FILE_BYTES)?
+    let actual_sha256 = sha256_hex(raw.view_of())?
+    require(actual_sha256 == expected_sha256, "permit sha256 mismatch")?
+    let text = bytes_to_str(raw)?
+    let permit = std.json.decode<ProviderPermit>(text) catch { _ => fail reject("malformed permit") }
+    require(permit.expires_at > now_s, "permit expired")?
+    require(permit.session_id == spec_session, "permit session mismatch")?
+    require(permit.checkpoint_seq == spec_checkpoint, "permit checkpoint mismatch")?
+    require(permit.checkpoint_digest == spec_cp_digest, "permit checkpoint digest mismatch")?
+    std.sys.Fs.remove(permit_path) catch { _ => fail reject("failed to consume permit") }
+    text
+}
+
+/// Validates container image, name, and command arguments, returning hardened `/usr/bin/docker`
+/// invocation arguments with zero network, read-only rootfs, dropped capabilities, and limits.
+pub fn provider_docker_restart_args(image: str, name: str, cmd: Vec<str>) -> Vec<str> fails { Rejected } {
+    require(valid_docker_image(image), "invalid container image")?
+    require(valid_container_name(name), "invalid container name")?
+    for a in cmd {
+        require(valid_container_cmd_arg(a), "dangerous container arg rejected")?
+    }
+    let args: Vec<str> = [
+        "run",
+        "--rm",
+        "--detach",
+        "--name",
+        name.clone(),
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--pids-limit=32",
+        "--memory=128m",
+        "--cpus=0.5",
+        "--user=65534:65534",
+        image.clone(),
+    ]
+    for a in cmd {
+        args.push(a.clone())
+    }
+    args
+}
+
+/// Executes a bounded `local_supervisor` restart after validating and consuming the one-shot
+/// private permit and verifying the executable is an allowlisted or owner-pinned absolute path.
+pub fn provider_restart_local(spec: ProviderRestartSpec) -> ProviderRestartOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    require(spec.provider_class == "local_supervisor", "invalid provider_class")?
+    require(is_lower_hex_bounded(spec.session_id, 16, 64), "invalid session_id")?
+    require(is_lower_hex_bounded(spec.replacement_session_id, 16, 64), "invalid replacement_session_id")?
+    require(spec.replacement_session_id != spec.session_id, "replacement_session_id must differ")?
+    validate_local_command(spec.command)?
+    let _ = provider_validate_permit(
+        spec.permit_path,
+        spec.expected_permit_sha256,
+        spec.session_id,
+        spec.checkpoint_seq,
+        spec.checkpoint_digest,
+        spec.now_s,
+    )?
+
+    let cmd = std.sys.command(spec.command)
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=/nonexistent", "LC_ALL=C"])
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { _ => fail reject("local supervisor spawn failed") }
+    let pid = child.pid()
+    let out = child.close() catch { _ => fail reject("local supervisor wait failed") }
+    require(!out.timed_out, "local supervisor timed out")?
+    match out.status {
+        .Code(0) => {}
+        _ => fail reject("local supervisor exited nonzero")
+    }
+    require(pid > 0, "local supervisor missing pid")?
+    let runtime_id = ""
+    std.text.push_u64(mut runtime_id, pid.to_u64())
+    let _ = std.sys.Clock.now()
+
+    let receipt_digest = compute_provider_receipt_digest(spec, runtime_id)?
+    ProviderRestartOutcome {
+        provider_class: spec.provider_class.clone(),
+        session_id: spec.session_id.clone(),
+        replacement_session_id: spec.replacement_session_id.clone(),
+        runtime_id,
+        provider_receipt_digest: receipt_digest,
+        started_at: spec.now_s,
+    }
+}
+
+/// Executes a hardened `container_runtime` restart via `/usr/bin/docker`, verifies the running
+/// container ID with `docker inspect`, and emits a deterministic `provider_receipt_digest`.
+pub fn provider_restart_container(
+    spec: ProviderRestartSpec,
+    image: str,
+    name: str,
+    cmd: Vec<str>,
+) -> ProviderRestartOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native } fails { Rejected } {
+    require(spec.provider_class == "container_runtime", "invalid provider_class")?
+    require(is_lower_hex_bounded(spec.session_id, 16, 64), "invalid session_id")?
+    require(is_lower_hex_bounded(spec.replacement_session_id, 16, 64), "invalid replacement_session_id")?
+    require(spec.replacement_session_id != spec.session_id, "replacement_session_id must differ")?
+    let docker_args = provider_docker_restart_args(image, name, cmd)?
+    let has_docker = std.sys.Fs.exists("/usr/bin/docker") catch { std.sys.IoError { .. } => false }
+    require(has_docker, "docker unavailable")?
+    let _ = provider_validate_permit(
+        spec.permit_path,
+        spec.expected_permit_sha256,
+        spec.session_id,
+        spec.checkpoint_seq,
+        spec.checkpoint_digest,
+        spec.now_s,
+    )?
+
+    let run_cmd = std.sys.command("/usr/bin/docker")
+    for a in docker_args {
+        std.sys.arg(mut run_cmd, a)
+    }
+    std.sys.timeout(mut run_cmd, 15_000_000_000)
+    let run_out = std.sys.Process.run(run_cmd) catch {
+        std.sys.IoError { .. } => fail reject("docker launch failed")
+        std.sys.Nonzero { output } => {
+            if output.timed_out { fail reject("docker launch timed out") }
+            fail reject("docker launch failed")
+        }
+    }
+    let _ = run_out
+
+    let ins_cmd = std.sys.command("/usr/bin/docker")
+    std.sys.arg(mut ins_cmd, "inspect")
+    std.sys.arg(mut ins_cmd, "--format")
+    std.sys.arg(mut ins_cmd, "{{.Id}} {{.State.Running}}")
+    std.sys.arg(mut ins_cmd, name)
+    std.sys.timeout(mut ins_cmd, 5_000_000_000)
+    let ins_out = std.sys.Process.run(ins_cmd) catch {
+        _ => {
+            let _ = provider_stop_container(name)
+            fail reject("docker inspect failed")
+        }
+    }
+    let line = ins_out.stdout.trim()
+    let parts = line.split(" ")
+    if parts.len() != 2 || parts[0].len() < 12 || parts[1] != "true" {
+        let _ = provider_stop_container(name)
+        fail reject("container not running")
+    }
+    let runtime_id = parts[0].clone()
+    let _ = std.sys.Clock.now()
+
+    let receipt_digest = compute_provider_receipt_digest(spec, runtime_id)?
+    ProviderRestartOutcome {
+        provider_class: spec.provider_class.clone(),
+        session_id: spec.session_id.clone(),
+        replacement_session_id: spec.replacement_session_id.clone(),
+        runtime_id,
+        provider_receipt_digest: receipt_digest,
+        started_at: spec.now_s,
+    }
+}
+
+/// Stops and removes a named container for clean teardown.
+pub fn provider_stop_container(name: str) -> bool needs { std.sys.Process } {
+    if !valid_container_name(name) { return false }
+    let cmd = std.sys.command("/usr/bin/docker")
+    std.sys.arg(mut cmd, "rm")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, name)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    match out.status {
+        .Code(0) => true
+        _ => false
+    }
+}
+
+/// Constructs and RS256-signs a `provider_restart_ack` `MeshEnvelope` (`ttl = 120s`)
+/// bound to `outcome.replacement_session_id` and `outcome.provider_receipt_digest`.
+pub fn provider_build_restart_ack(
+    coord: MeshCoordinator,
+    principal_hash: str,
+    priv_pem: str,
+    kid: str,
+    nonce: str,
+    outcome: ProviderRestartOutcome,
+    expected_epoch: u64,
+    checkpoint_seq: u64,
+    checkpoint_digest: str,
+    lease_ttl_s: i64,
+    now_s: i64,
+) -> str needs { Native } fails { Rejected } {
+    require(is_hex64(principal_hash), "invalid principal_hash")?
+    require(is_lower_hex_bounded(nonce, 16, 64), "invalid nonce")?
+    require(outcome.provider_class.len() > 0, "missing provider_class")?
+    require(is_hex64(outcome.provider_receipt_digest), "invalid provider_receipt_digest")?
+    require(is_lower_hex_bounded(outcome.replacement_session_id, 16, 64), "invalid replacement_session_id")?
+    require(lease_ttl_s >= 5 && lease_ttl_s <= MESH_MAX_LEASE_TTL_S, "invalid lease ttl")?
+    if checkpoint_seq > 0 || checkpoint_digest.len() > 0 {
+        require(is_hex64(checkpoint_digest), "invalid checkpoint_digest")?
+    }
+    let env = MeshEnvelope {
+        kind: "provider_restart_ack",
+        resource_hash: coord.resource_hash.clone(),
+        principal_hash: principal_hash.clone(),
+        session_id: outcome.replacement_session_id.clone(),
+        nonce: nonce.clone(),
+        issued_at: now_s,
+        expires_at: now_s + MESH_WAKE_MAX_TTL_S,
+        expected_epoch,
+        lease_ttl_s,
+        checkpoint_seq,
+        checkpoint_digest: checkpoint_digest.clone(),
+        provider_class: outcome.provider_class.clone(),
+        provider_receipt_digest: outcome.provider_receipt_digest.clone(),
+        kid: kid.clone(),
+    }
+    let signed = mesh_sign_request(env, priv_pem)?
+    std.json.encode(signed)
+}

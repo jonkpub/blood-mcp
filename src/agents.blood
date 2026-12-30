@@ -56,20 +56,9 @@ pub fn agent_status(inbox: Inbox, store: Store) -> str needs { Native, std.sys.C
 pub fn seed_agents(inbox: Inbox, revision: str) needs { Native, std.sys.Clock } fails { Rejected } {
     let stamp = wall_seconds()
     for alias in ALIASES {
-        let params = std.json.encode(SeedParam { alias: alias.clone(), revision: revision.clone(), stamp })
-        let alias_owned = alias.clone()
-        let rev_owned = revision.clone()
-        let arr = "[\"$alias_owned\",\"unknown\",\"No reviewed activity published.\",\"$rev_owned\",$stamp,\"No reviewed result published.\"]"
-        let _ = params
+        let arr = "[\"$alias\",\"unknown\",\"No reviewed activity published.\",\"$revision\",$stamp,\"No reviewed result published.\"]"
         sqlite_exec(inbox.db, "INSERT OR IGNORE INTO agents VALUES(?,?,?,?,?,?)", arr)?
     }
-}
-
-@derive(std.Json)
-struct SeedParam {
-    alias: str
-    revision: str
-    stamp: i64
 }
 
 pub fn guidance_submit(inbox: Inbox, store: Store, cache: PolicyCache, actor: str, label: str, alias: str, revision: str, message: str, key: str) -> str needs { Native, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Rejected } {
