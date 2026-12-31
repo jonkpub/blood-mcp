@@ -2,6 +2,11 @@ namespace blood_mcp
 
 pub const OCI_PREFLIGHT_TIMEOUT_NS: u64 = 5_000_000_000
 pub const OCI_STDERR_CAP: u64 = 4_096
+// Source-level release hold, not an environment override. The current
+// preflight does not mount the private snapshot as the actual container UID.
+// Keep disabled until an independently reviewed real mounted test passes.
+pub const OCI_MOUNT_IDENTITY_VERIFIED: bool = false
+pub const OCI_EXECUTION_UNAVAILABLE: str = "execution sandbox unavailable: OCI mount identity not independently verified"
 
 pub fn oci_image_ok(image: str) -> bool {
     if image.len() == 0 || image.len() > 256 { return false }
@@ -203,7 +208,7 @@ pub fn oci_sandbox_enabled(store: Store) -> bool needs { std.sys.Env, std.sys.Fs
     let flag = std.sys.Env.var_non_empty("BLOOD_MCP_OCI_SANDBOX") ?? ""
     if flag != "1" { return false }
     let image = std.sys.Env.var_non_empty("BLOOD_MCP_OCI_IMAGE") ?? ""
-    if !oci_image_ok(image) { return false }
+    if !oci_image_ok(image) || !OCI_MOUNT_IDENTITY_VERIFIED { return false }
     oci_sandbox_preflight(image)
 }
 
@@ -219,6 +224,7 @@ priv fn oci_docker_command(work_dir: str, blood_dir: str, image: str, args: Vec<
 }
 
 pub fn oci_run_blood(work_dir: str, blood_dir: str, image: str, args: Vec<str>, timeout_ns: u64) -> CmdOut needs { std.sys.Process, std.sys.Fs } fails { Rejected } {
+    require(OCI_MOUNT_IDENTITY_VERIFIED, OCI_EXECUTION_UNAVAILABLE)?
     let cmd = oci_docker_command(work_dir, blood_dir, image, args, timeout_ns)?
     require(std.sys.Fs.exists("/usr/bin/docker") catch { std.sys.IoError { .. } => false }, "execution sandbox unavailable")?
 

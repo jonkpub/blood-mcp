@@ -3,36 +3,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const KERNEL_DIR = path.resolve(__dirname, "../blood-kernel");
-const WASM_PATH = path.resolve(KERNEL_DIR, "out/mesh_kernel.wasm");
+// The audited build must create the actual staging import, not a temporary
+// substitute. Running tests from a clean checkout without building now fails.
+const WASM_PATH = path.resolve(__dirname, "../src/mesh_kernel.wasm");
 
-function readOrBuildKernelBytes() {
-  if (fs.existsSync(WASM_PATH)) {
-    return fs.readFileSync(WASM_PATH);
-  }
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "blood-kernel-stg-"));
-  const tmpWasm = path.join(tmpDir, "mesh_kernel.wasm");
-  try {
-    execFileSync(
-      process.env.BLOOD_BIN || "blood",
-      ["build", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--opt", "z", "-o", tmpWasm],
-      { cwd: KERNEL_DIR, stdio: "inherit" },
-    );
-    return fs.readFileSync(tmpWasm);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-const wasmBytes = readOrBuildKernelBytes();
+const wasmBytes = fs.readFileSync(WASM_PATH);
 const wasmMod = new WebAssembly.Module(wasmBytes);
 
 const hooks = registerHooks({

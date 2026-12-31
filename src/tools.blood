@@ -659,9 +659,9 @@ priv fn catalog_for_all() -> mcp.Catalog fails { mcp.Error } {
         tool("compare_agents_md", "Compare two AGENTS.md revisions as inline text.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"before\":{\"type\":\"string\"},\"after\":{\"type\":\"string\"}}}", true, false)?,
         tool("workspace_events", "Scoped durable event feed with replay cursor.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"cursor\":{\"type\":\"integer\",\"minimum\":0}}}", true, false)?,
         tool("task_status", "Look up or cancel a durable job.", "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"job\"],\"properties\":{\"job\":{\"type\":\"string\"},\"cancel\":{\"type\":\"boolean\"}}}", true, false)?,
-        tool("blood_test", "Opt-in sandboxed Blood tests. Disabled unless isolation is available.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"},\"cancel\":{\"type\":\"boolean\"},\"job\":{\"type\":\"string\"}}}", false, true)?,
-        tool("blood_build", "Opt-in sandboxed native build.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"}}}", false, true)?,
-        tool("blood_wasm", "Opt-in sandboxed WASM build.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"}}}", false, true)?,
+        tool("blood_test", "Sandboxed Blood tests held until mounted execution identity is independently verified.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"},\"cancel\":{\"type\":\"boolean\"},\"job\":{\"type\":\"string\"}}}", false, true)?,
+        tool("blood_build", "Sandboxed native build held until mounted execution identity is independently verified.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"}}}", false, true)?,
+        tool("blood_wasm", "Sandboxed WASM build held until mounted execution identity is independently verified.", "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"revision\":{\"type\":\"string\"}}}", false, true)?,
         ],
         resources: .Dynamic,
         resource_templates: [

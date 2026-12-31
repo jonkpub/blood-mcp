@@ -37,9 +37,10 @@ and `./blood-mcp provider-restart STATE SPEC_JSON [--container IMAGE NAME]`
 (supporting `local_supervisor` and `container_runtime` restarts from a
 one-shot `0600` permit, with optional RS256-signed `provider_restart_ack`
 output via `--ack-key`, `--principal`, `--resource-hash`, `--kid`, and
-`--epoch`). Separately, MCP `blood_test` / `blood_build` execution remains
-disabled by default and fails closed unless `BLOOD_MCP_OCI_SANDBOX=1`, a valid
-`BLOOD_MCP_OCI_IMAGE`, and a passing Docker preflight are configured.
+`--epoch`). Separately, MCP `blood_test` / `blood_build` / `blood_wasm` execution
+remains held, including with OCI opt-in, until real mounted execution under
+the intended non-root identity is independently verified. The current Docker
+preflight does not establish access to the owner-private snapshot.
 
 Pending effects are recovery metadata. Reconcile the live lease, owner,
 epoch, cancellation and deadline before execution. A persisted signed receipt
@@ -88,8 +89,32 @@ synthetic keys and databases. Discard the directory after the test.
 blood pkg fetch
 blood check
 TMPDIR="$(mktemp -d)" BLOOD_MCP_HOME="$PWD" BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching
+sh mesh-do/build-staging-kernel.sh
 node --test mesh-do/test/*.mjs
+npm ci --prefix mesh-do/test --ignore-scripts --no-fund --no-audit
+node mesh-do/test/staging_bundle.cjs
 ```
 
-The Node harness imports the actual TypeScript class, substitutes the platform
-base class and reconstructs objects over local SQLite. It does not run workerd.
+The kernel build uses Blood 0.0.28, checks zero host imports and the expected
+root/exports, and atomically generates the ignored `mesh-do/src/mesh_kernel.wasm`
+file at the actual staging import. The build admits root/source/kernel
+directories without following links, holds their descriptors and rechecks
+identity during publication; the verified bytes are written using an exclusive
+private file and a same-directory atomic replace. A redirected or replaced source directory observed at the pre/post checks,
+or a destination directory, is refused. The held descriptor cannot be redirected
+to a substitute; a concurrent same-user rename between checks can leave output
+in the originally admitted directory and cause publication to report failure.
+Use an owner-controlled checkout; this is not an adversarial same-user race guarantee.
+The staging Wrangler configuration runs this
+build command from `mesh-do/`; run any separately approved Wrangler local
+build/dry-run from that directory. Generated WASM is not committed or deployed
+by these steps.
+
+The Node unit harness imports the TypeScript class, substitutes the platform
+base class and reconstructs objects over local SQLite; it is not a Workerd
+test. The separate locked Miniflare gate `staging_bundle.cjs` uses a clean
+private temporary file-based module graph, resolves the real Wasm import and
+checks the local staging Worker/DO. Unlike the older local Workerd parity
+fixture for `index.ts`, this gate actually loads staging.ts and its artifact.
+It is a local bundling/runtime gate, not a hosted deployment or verification
+of a production Wrangler release.

@@ -2,6 +2,10 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "blood-mesh-wake-staging",
   "main": "src/staging.ts",
+  "build": {
+    "command": "sh ./build-staging-kernel.sh",
+    "cwd": "."
+  },
   "compatibility_date": "2026-01-01",
   "observability": {
     "enabled": false,
