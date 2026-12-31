@@ -227,3 +227,23 @@ test "oci_docker_args accepts build opt dev release list and oci_run_blood rejec
         assert rejected
     }
 }
+
+
+test "oci mount verification hold refuses valid opt-in and direct execution" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess, std.sys.Clock.Live, Native } {
+        let image = "ghcr.io/blood-lang/blood@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        std.sys.Env.Test.set("BLOOD_MCP_OCI_SANDBOX", "1")
+        std.sys.Env.Test.set("BLOOD_MCP_OCI_IMAGE", image)
+        assert !OCI_MOUNT_IDENTITY_VERIFIED
+        assert !oci_sandbox_enabled(dummy_oci_store())
+        // Even otherwise valid arguments must not reach Docker before the
+        // source-level mount-identity gate is satisfied.
+        let rejected = try {
+            let _ = oci_run_blood("/work", "/opt/blood", image, ["check"], 5_000_000_000)?
+            false
+        } catch {
+            Rejected { .. } => true
+        }
+        assert rejected
+    }
+}

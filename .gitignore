@@ -15,3 +15,5 @@ pending/
 audit.jsonl
 *.zip
 mesh-do/blood-kernel/out/
+mesh-do/src/mesh_kernel.wasm
+mesh-do/src/.kernel-build.*

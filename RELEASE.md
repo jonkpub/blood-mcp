@@ -9,7 +9,7 @@ Baseline: Blood 0.0.25 / PsychoScript 0.21.0 reference bridge at `94025c42`.
 - Compiler tools pinned to Blood 0.0.28: `blood_check`, `blood_show`, `blood_guide`.
 - `check_agents_md` / `compare_agents_md` with inherited nested review. Instructions are never executed.
 - Parsed MCP protocol negotiation for 2026-07-28 and handshake revisions, principal-bound sessions, notification 202 responses, scoped durable events, and OAuth metadata without dynamic client registration.
-- `blood_test` / `blood_build` / `blood_wasm` remain disabled by default; `blood_test` and `blood_build` are available only behind the fail-closed opt-in OCI sandbox (`BLOOD_MCP_OCI_SANDBOX=1` with valid `BLOOD_MCP_OCI_IMAGE` and passing Docker preflight).
+- `blood_test` / `blood_build` / `blood_wasm` are held fail-closed, even with OCI opt-in, pending independent verification of the actual mounted snapshot/toolchain identity and a successful isolated execution test. The current preflight alone is insufficient.
 
 ## Compatibility
 

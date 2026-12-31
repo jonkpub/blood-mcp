@@ -36,7 +36,7 @@ pub fn exec_enabled(store: Store) -> bool needs { std.sys.Env, std.sys.Fs, std.s
 }
 
 pub fn blood_exec(mut rt: Runtime, kind: str, args: ExecArgs) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Native, std.sys.Env } fails { Rejected } {
-    require(exec_enabled(rt.store), "execution sandbox unavailable")?
+    require(exec_enabled(rt.store), OCI_EXECUTION_UNAVAILABLE)?
     require(kind == "test" || kind == "build" || kind == "wasm", "invalid request")?
     if args.cancel {
         require(args.job.len() > 0, "invalid request")?
